@@ -6,7 +6,7 @@ from feature import add_data_to_row, cleaning_data,adding_features
 import os
 load_dotenv()
 
-Cols = ["hour","day","month","dayofaweek"]
+Cols = ["hour","day","month","weekday"]
 
 def get_featurestore():
     project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
@@ -37,7 +37,7 @@ def type_fix(data):
 
 def match_database_schema(feature_group, data):
     data = type_fix(data)
-    for f in feature_group.columns:
+    for f in feature_group.features:
         if f.name in data.columns:
             if f.type == "timestamp":
                 data[f.name] = pd.to_datetime(data[f.name], utc=True)

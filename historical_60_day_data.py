@@ -36,7 +36,7 @@ def get_data(url, params, retries=3):
 
 #fetch historical weather data form openmeteo
 def weatherBackfill():
-    parameters = {"latitude": Latitude, "longitude":Longitude, "past_days": 30, "forecast_days":1, "timezone":"UTC", "wind_speed_unit":"ms", "hourly": ",".join(["temperature_2m", "relative_humidity_2m","wind_speed_10m","wind_direction_10m", "precipitation", "uv_index", "precipitation_probability"])}
+    parameters = {"latitude": Latitude, "longitude":Longitude, "past_days": 60, "forecast_days":1, "timezone":"UTC", "wind_speed_unit":"ms", "hourly": ",".join(["temperature_2m", "relative_humidity_2m","wind_speed_10m","wind_direction_10m", "precipitation", "uv_index", "precipitation_probability"])}
     json_response = get_data("https://api.open-meteo.com/v1/forecast",parameters)
     hourly = json_response.get("hourly",{})
     weather_Data = {        
@@ -116,16 +116,18 @@ if __name__ == "__main__":
     print("targets available:", int(add_Targets(history)["target_temp"].notna().sum()))
     project = hopsworks.login(api_key_value=HOP_KEY)
     featureStore = project.get_feature_store()
-    raw_features = featureStore.get_or_create_feature_group(name="raw_observations", version=1,primary_key=["timestamp"], event_time="timestamp")
-    feat_fg = featureStore.get_or_create_feature_group(name="weather_features", version=1,primary_key=["timestamp"], event_time="timestamp")
+    raw_features = featureStore.get_or_create_feature_group(name="raw_observations", version=1,primary_key=["timestamp"], event_time="timestamp", time_travel_format="HUDI")
+    feat_fg = featureStore.get_or_create_feature_group(name="weather_features", version=1,primary_key=["timestamp"], event_time="timestamp", time_travel_format="HUDI")
     raw_cols = ["timestamp", "temp", "humidity", "wind_speed", "wind_deg", "precip_mm","rain_prob", "uv_index", "aqi_ow", "aqi_aqicn", "aqi_fused"]
     RENAME = {"temp": "weather", "precip_mm": "precipitation", "rain_prob": "rain_probability","aqi_ow": "openweather_aqi", "aqi_aqicn": "aqicn_aqi", "aqi_fused": "fused_aqi","wind_deg": "wind_degree"}
-
     raw_out = history[raw_cols].rename(columns=RENAME)
     feat_out = history.rename(columns=RENAME)
     bad = False
     for fg, d in [(raw_features, raw_out), (feat_fg, feat_out)]:
         exp = [f.name for f in fg.features]
+        if not exp:  # brand-new feature group: schema is created from the first insert
+            print(fg.name, "| new feature group, skipping schema check")
+            continue
         missing = [c for c in exp if c not in d.columns]
         extra = [c for c in d.columns if c not in exp]
         print(fg.name, "| missing:", missing, "| extra:", extra)

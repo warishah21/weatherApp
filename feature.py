@@ -1,34 +1,36 @@
 import pandas as pd
 
-#converting us and pm2.5 scale to an array(chi,ihi,ilo,cho) => (uppper PM2.5 concentration, lower aqi value, upper aqivalue, lower PM2,5 concentration)
-breakpoints = [(9.0 , 0, 50, 0.0), (35.4, 51, 100,9.1), (55.4,101,150,35.5), (125.4,151,200,55.5), (225.4,201,300,125.4),(325.4,301,500,225.5)]
+#converting us and pm2.5 scale to an array(chi,ihi,ilo,cho) => ( (pm_low, pm_high, aqi_low, aqi_high))
+breakpoints = [(0.0, 9.0, 0, 50), (9.1, 35.4, 51, 100), (35.5, 55.4, 101, 150), (55.5, 125.4, 151, 200), (125.5, 225.4, 201, 300),(225.5, 325.4, 301, 500)]
 
 # calculates amount of the PM2.5 in the air and approximates it using US AQI scale
-def calculate_airquality(PM2_5,upper_pm,lower_pm,loweraqi,higherqi):
-    return ((higherqi-loweraqi)/(upper_pm-lower_pm)*(PM2_5-lower_pm)+loweraqi)
+def calculate_airquality(PM2_5,low_pm,high_pm,low_aqi,high_aqi):
+    return ((high_aqi-low_aqi)/(high_pm-low_pm)*(PM2_5-low_pm)+low_aqi)
 
 def convertingPM25(PM25):
-    if PM25 is None:
+    if PM25 is None or pd.isna(PM25):
         return None
+    PM25 = max(float(PM25), 0.0)
 
-    for upper_pm,upperaqi,loweraqi,lowerpm in breakpoints:
-        if PM25<=upper_pm:
-            return calculate_airquality(PM25,upper_pm,lowerpm,loweraqi,upperaqi)
+    for low_pm,high_pm,low_aqi,high_aqi in breakpoints:
+        if PM25 <= high_pm:
+            return calculate_airquality(max(PM25,low_pm), low_pm, high_pm, low_aqi, high_aqi)
     return 500
 
 #combining the data from differnet platform to one to ssave it later
 #getting air quality data from noth apis and fusing them
 def get_aqicn_data(aqicn):
     try:
-        return aqicn["data"]["aqi"]
+        return float(aqicn["data"]["aqi"])
     except (KeyError, TypeError,ValueError):
         return None
 
 
 def get_PM25_ow_data(openweather_airquality):
-    if openweather_airquality is None:
+    try:
+        return openweather_airquality["list"][0]["components"]["pm2_5"]
+    except (KeyError, IndexError, TypeError):
         return None
-    return openweather_airquality["list"][0]["components"]["pm2_5"]
 
 def choose_appropriate_aqi(aqi_of_aqicn,aqi_of_ow):
     if aqi_of_aqicn is not None:
@@ -41,14 +43,17 @@ def add_data_to_row(openweather_temp,openweather_aq,aciqn,openmeteo):
     aciqn_aqi = get_aqicn_data(aciqn)
     fuse_aq = choose_appropriate_aqi(aciqn_aqi,aqi_OPENWEATHER)
     openMeteo = openmeteo or {}
+    ow = openweather_temp or {}
+    main = ow.get("main", {})
+    wind = ow.get("wind", {})
 
     return{
         "timestamp": pd.Timestamp.now(tz="UTC").floor("h"),
-        "weather": openweather_temp["main"]["temp"] if openweather_temp else None,
-        "humidity": openweather_temp["main"]["humidity"] if openweather_temp else None,
-        "wind_speed": openweather_temp["wind"]["speed"] if openweather_temp else None,
-        "wind_degree": openweather_temp["wind"].get("deg")if openweather_temp else None,
-        "precipitation": openweather_temp.get("rain", {}).get("1h",0.0)if openweather_temp else None,
+        "weather": main.get("temp"),
+        "humidity": main.get("humidity"),
+        "wind_speed": wind.get("speed"),
+        "wind_degree": wind.get("deg"),
+        "precipitation": ow.get("rain", {}).get("1h", 0.0) if ow else None,
         "rain_probability": openMeteo.get("rain_probab"),
         "uv_index": openMeteo.get("uv_index"),
         "openweather_aqi": aqi_OPENWEATHER,
@@ -58,11 +63,16 @@ def add_data_to_row(openweather_temp,openweather_aq,aciqn,openmeteo):
     
 #handling the missing values - imputATION
 def cleaning_data(data):
+    data = data.copy()
+    for col in data.columns:
+        if col != "timestamp" and not pd.api.types.is_bool_dtype(data[col]):
+            data[col] = pd.to_numeric(data[col], errors="coerce")
+
     data = data.sort_values("timestamp")
     data = data.drop_duplicates("timestamp",keep="last")
     #creates an hourly data
     data = data.set_index("timestamp").resample("1h").asfreq()
-    data["is_missing"] = data.drop(columns=["openweather_aqi","aqicn_aqi"], errors="ignore").isna().any(axis=1)
+    data["is_missing"] = data.drop(columns=["openweather_aqi", "aqicn_aqi", "aqi_ow", "aqi_aqicn"], errors="ignore").isna().any(axis=1)
     numerical_columns = data.select_dtypes("number").columns
     data[numerical_columns] = data[numerical_columns].ffill(limit=3)
     #filling the remainnnng col usingtypical value of the hour of the day
@@ -80,10 +90,10 @@ def adding_features(data):
     data["weekday"] = data["timestamp"].dt.weekday
 
     cols = ["weather","humidity","fused_aqi"]
-    for c in cols:
-        data[c + "_diff3"] = data[c] - data[c].shift(3)
-        data[c + "_avg6"] = data[c].rolling(window=6,min_periods=1).mean()
-        data[c +"_avg24"] = data[c].rolling(window=24, min_periods=1).mean()
+    for col in cols:
+        data[col + "_diff3"] = data[col] - data[col].shift(3)
+        data[col + "_avg6"] = data[col].rolling(window=6,min_periods=1).mean()
+        data[col +"_avg24"] = data[col].rolling(window=24, min_periods=1).mean()
 
     return data
 

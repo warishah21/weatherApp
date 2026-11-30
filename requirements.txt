@@ -1,2 +1,5 @@
 streamlit
 requests
+pandas
+python-dotenv
+hopsworks[python]

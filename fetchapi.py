@@ -1,8 +1,8 @@
-import http
 import os , requests
 from datetime import datetime, timezone
 import pandas as pd
 from dotenv import load_dotenv
+import time
 
 load_dotenv()
 
@@ -12,10 +12,14 @@ latitude = 24.8608
 longitude = 67.0104
 city_name = "karachi"
 
-def get_data(url, params):
-    response = requests.get(url, params, timeout=15)
-    response.raise_for_status()
-    return response.json()
+def get_data(url, params, retries=3):
+    for attempt in range(retries):
+        response = requests.get(url, params, timeout=15)
+        if response.status_code==429 and attempt < retries-1:
+            time.sleep(10*(attempt+1))
+            continue
+        response.raise_for_status()
+        return response.json()
 def get_openweather_weather():
     api_link = "https://api.openweathermap.org/data/2.5/weather"
     parameter = {"lat": latitude, "lon": longitude, "appid": OPENWEATHER_KEY, "units" : "metric"}
