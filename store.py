@@ -41,13 +41,17 @@ def match_database_schema(feature_group, data):
     for f in feature_group.features:
         if f.name in data.columns:
             if f.type == "timestamp":
-                data[f.name] = pd.to_datetime(data[f.name], utc=True)
+                data[f.name] = pd.to_datetime(data[f.name], utc=True).dt.tz_localize(None)
             elif f.type == "double":
                 data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("float64")
             elif f.type == "float":
                 data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("float32")
             elif f.type == "bigint":
-                data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("Int64")
+                if f.name == "timestamp":
+                    ts = pd.to_datetime(data[f.name], utc=True)
+                    data[f.name] = (ts.astype("int64") // 10**6).astype("int64")
+                else:
+                    data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("Int64")
             elif f.type == "int":
                 data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("Int32")
     return data
@@ -62,17 +66,18 @@ def safe(fn, name):
 
 #Retry on Hopsworks connection or job errors (Kafka timeouts, failed materialization).
 def insert_with_retry(feature_group, df, tries=4, chunk_size=300):
-    """Inserts only new timestamps in chunks to avoid Hudi Long-vs-Instant upsert crashes."""
     if df is None or df.empty:
         return
 
     prepared = match_database_schema(feature_group, df)
 
-    # Filter out timestamps already in Hopsworks so Hudi never runs EventTimeRecordMerger (UPDATE)
     try:
         existing = feature_group.select(["timestamp"]).read()
         if not existing.empty:
-            existing_ts = set(pd.to_datetime(existing["timestamp"], utc=True).dt.tz_localize(None))
+            if pd.api.types.is_integer_dtype(prepared["timestamp"]):
+                existing_ts = set(pd.to_numeric(existing["timestamp"], errors="coerce").dropna().astype("int64"))
+            else:
+                existing_ts = set(pd.to_datetime(existing["timestamp"], utc=True).dt.tz_localize(None))
             prepared = prepared[~prepared["timestamp"].isin(existing_ts)].copy()
     except Exception as e:
         print(f"Skipping existing timestamp check for {feature_group.name}: {e}")
