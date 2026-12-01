@@ -68,8 +68,6 @@ def airQualityBackfill(end):
 
             rows.append({"timestamp":timestamp,"aqi_ow":air_quality})
         start = stop
-    if not rows:
-        return pd.DataFrame({"timestamp": pd.Series(dtype="datetime64[ns, UTC]"), "aqi_ow": pd.Series(dtype="float64")})
     data = pd.DataFrame(rows)
     return data.drop_duplicates(subset="timestamp")
 
@@ -100,16 +98,14 @@ def building_history():
     merged_data["weather"] = merged_data["temp"]
     merged_data["fused_aqi"] = merged_data["aqi_fused"]
     merged_data = adding_features(merged_data)
-    merged_data = merged_data.drop(columns=["weather", "fused_aqi"])
 
-  
-    lag_cols = [c for c in merged_data.columns if c.endswith("_diff3")]
-    merged_data[lag_cols] = merged_data[lag_cols].fillna(0.0)
+    merged_data = merged_data.drop(
+        columns=["weather", "fused_aqi"]
+    )
 
     merged_data["hour"] = merged_data["hour"].astype("int64")
     merged_data["day"] = merged_data["day"].astype("int64")
     merged_data["month"] = merged_data["month"].astype("int64")
-    merged_data["weekday"] = merged_data["weekday"].astype("int64")
 
     return merged_data
 
@@ -129,7 +125,7 @@ if __name__ == "__main__":
     bad = False
     for fg, d in [(raw_features, raw_out), (feat_fg, feat_out)]:
         exp = [f.name for f in fg.features]
-        if not exp:  
+        if not exp:  # brand-new feature group: schema is created from the first insert
             print(fg.name, "| new feature group, skipping schema check")
             continue
         missing = [c for c in exp if c not in d.columns]

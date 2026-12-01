@@ -5,6 +5,7 @@ from feature import add_data_to_row, cleaning_data, adding_features
 
 
 def safe(fn, name):
+    """Optional sources may fail; the fusion logic already handles None."""
     try:
         return fn()
     except Exception as e:
@@ -13,7 +14,7 @@ def safe(fn, name):
 
 
 if __name__ == "__main__":
-    weather = safe(get_openweather_weather, "OpenWeather weather")
+    weather = get_openweather_weather()  # required
     pollution = safe(get_openweather_airquality, "OpenWeather air quality")
     aqicn = safe(get_aqicn_airquality, "AQICN")
     meteo = safe(get_openmeteo, "Open-Meteo")
