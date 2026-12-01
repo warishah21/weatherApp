@@ -104,7 +104,7 @@ def run():
     feature_Store = get_featurestore()
 
     raw_Features, features = get_featureGroup(feature_Store)
-    weather = safe(get_openweather_weather, "OpenWeather tempersture")
+    weather = safe(get_openweather_weather, "OpenWeather temperature")
     openweather_aq = safe(get_openweather_airquality, "OpenWeather air quality")
     aqicn_data = safe(get_aqicn_airquality, "AQICN")
     openmeteo_data = safe(get_openmeteo, "Open-Meteo")
@@ -112,8 +112,10 @@ def run():
     if all(src is None for src in (weather, openweather_aq, aqicn_data, openmeteo_data)):
         raise RuntimeError("All data sources failed, nothing to store this hour")
 
+    current_data = pd.DataFrame([add_data_to_row(weather, openweather_aq, aqicn_data, openmeteo_data)])
+    now = current_data["timestamp"].iloc[0]
 
-    current_data = pd.DataFrame([add_data_to_row(weather,openweather_aq,aqicn_data,openmeteo_data)])
+    # Save the live observation first so it is never lost if a later step fails.
     insert_with_retry(raw_Features, current_data)
 
     try:
@@ -122,39 +124,31 @@ def run():
     except Exception as e:
         print(f"Could not read existing history ({e}), starting fresh window.")
         history = pd.DataFrame(columns=current_data.columns)
+        history["timestamp"] = pd.to_datetime(history["timestamp"], utc=True)
 
+    # Self-heal: backfill raw hours missed by GitHub Actions / Hopsworks timeouts.
+    missing_rows = pd.DataFrame(columns=current_data.columns)
     recent_fill = safe(lambda: fetch_recent_hours(hours=24), "Recent 24h self-heal")
     if recent_fill is not None and not recent_fill.empty:
-        existing_ts = set(history["timestamp"].dt.floor("h")) if not history.empty else set()
+        existing_ts = set(history["timestamp"].dt.floor("h")) | {now}
         missing_rows = recent_fill[~recent_fill["timestamp"].isin(existing_ts)].copy()
         if not missing_rows.empty:
             print(f"Backfilling {len(missing_rows)} missed hour(s) into raw_observations...")
-            raw_to_insert = pd.concat([missing_rows, current_data], ignore_index=True).drop_duplicates("timestamp", keep="last")
-        else:
-            raw_to_insert = current_data
-    else:
-        raw_to_insert = current_data
+            insert_with_retry(raw_Features, missing_rows)
 
-    insert_with_retry(raw_Features, raw_to_insert)
-
-    # 3. Build features over the last 72 hours and insert newly generated rows
-    combined = pd.concat([history, raw_to_insert], ignore_index=True)
+    # Build features over a 96h window (72h to store + 24h warm-up for the rolling averages).
+    # Every row of the last 72h is offered to the feature group; insert_with_retry skips timestamps
+    # that already exist, so hours whose feature insert failed in an earlier run are repaired too.
+    frames = [f for f in (history, missing_rows, current_data) if not f.empty]
+    combined = pd.concat(frames, ignore_index=True)
     combined["timestamp"] = pd.to_datetime(combined["timestamp"], utc=True)
-    cutoff = current_data["timestamp"].iloc[0] - pd.Timedelta(hours=72)
-    combined = combined[combined["timestamp"] >= cutoff].sort_values("timestamp")
+    combined = combined[combined["timestamp"] >= now - pd.Timedelta(hours=96)]
 
     df_feat = adding_features(cleaning_data(combined))
-    # Backfill initial NaNs in diff3 so Hudi doesn't choke on leading nulls
-    df_feat = df_feat.bfill().ffill()
-
-    # Insert all rows from this run (current hour + any healed hours)
-    healed_ts = set(raw_to_insert["timestamp"].dt.floor("h"))
-    feat_to_insert = df_feat[df_feat["timestamp"].dt.floor("h").isin(healed_ts)].copy()
+    feat_to_insert = df_feat[df_feat["timestamp"] >= now - pd.Timedelta(hours=72)].copy()
     insert_with_retry(features, feat_to_insert)
-    print(f"Successfully stored {len(feat_to_insert)} row(s) up to {current_data['timestamp'].iloc[0]}.")
+    print(f"Feature pass complete up to {now}.")
 
 
 if __name__ == "__main__":
     run()
-
-

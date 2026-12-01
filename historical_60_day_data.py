@@ -68,6 +68,8 @@ def airQualityBackfill(end):
 
             rows.append({"timestamp":timestamp,"aqi_ow":air_quality})
         start = stop
+    if not rows:
+        return pd.DataFrame({"timestamp": pd.Series(dtype="datetime64[ns, UTC]"), "aqi_ow": pd.Series(dtype="float64")})
     data = pd.DataFrame(rows)
     return data.drop_duplicates(subset="timestamp")
 

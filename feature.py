@@ -91,7 +91,7 @@ def adding_features(data):
 
     cols = ["weather","humidity","fused_aqi"]
     for col in cols:
-        data[col + "_diff3"] = data[col] - data[col].shift(3)
+        data[col + "_diff3"] = (data[col] - data[col].shift(3)).fillna(0.0)
         data[col + "_avg6"] = data[col].rolling(window=6,min_periods=1).mean()
         data[col +"_avg24"] = data[col].rolling(window=24, min_periods=1).mean()
 

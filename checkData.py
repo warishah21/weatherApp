@@ -4,7 +4,7 @@ import hopsworks
 from dotenv import load_dotenv
 
 load_dotenv()
-project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORK"))
+project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
 feature_Store = project.get_feature_store()
 df = feature_Store.get_feature_group("weather_features", version=1).read()
 df= df.sort_values("timestamp")

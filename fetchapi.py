@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import pandas as pd
 from dotenv import load_dotenv
 import time
+from feature import convertingPM25
 
 load_dotenv()
 
@@ -14,12 +15,14 @@ city_name = "karachi"
 
 def get_data(url, params, retries=3):
     for attempt in range(retries):
-        response = requests.get(url, params, timeout=15)
+        response = requests.get(url, params=params, timeout=30)
         if response.status_code==429 and attempt < retries-1:
             time.sleep(10*(attempt+1))
             continue
         response.raise_for_status()
         return response.json()
+    raise RuntimeError(f"Request to {url} failed after {retries} attempts")
+
 def get_openweather_weather():
     api_link = "https://api.openweathermap.org/data/2.5/weather"
     parameter = {"lat": latitude, "lon": longitude, "appid": OPENWEATHER_KEY, "units" : "metric"}
@@ -30,7 +33,7 @@ def get_openweather_airquality():
     return get_data(api_link,parameter)
 
 def get_aqicn_airquality():
-    api_link = f"https://waqi.info:{latitude};{longitude}/"
+    api_link = f"https://api.waqi.info/feed/geo:{latitude};{longitude}/"
     result = get_data(api_link, {"token":AQICN_KEY})
     if result.get("status") != "ok":
         raise ValueError("AQICN data not reachable")
@@ -48,7 +51,6 @@ def get_openmeteo():
 
 
 def fetch_recent_hours(hours=24):
-    """Self-healing backfill for any hours missed by GitHub Actions or Hopsworks timeouts."""
     end = pd.Timestamp.now(tz="UTC").floor("h")
     start = end - pd.Timedelta(hours=hours)
 
@@ -62,7 +64,7 @@ def fetch_recent_hours(hours=24):
         "wind_speed_unit": "ms",
         "hourly": "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,precipitation,uv_index,precipitation_probability",
     }
-    om_json = get_data("https://open-meteo.com", om_params).get("hourly", {})
+    om_json = get_data("https://api.open-meteo.com/v1/forecast", om_params).get("hourly", {})
     df_w = pd.DataFrame({
         "timestamp": pd.to_datetime(om_json["time"], utc=True),
         "weather": om_json["temperature_2m"],
@@ -83,7 +85,7 @@ def fetch_recent_hours(hours=24):
         "start": int(start.timestamp()),
         "end": int(end.timestamp()),
     }
-    aq_records = get_data("https://openweathermap.org/history", aq_params).get("list", [])
+    aq_records = get_data("https://api.openweathermap.org/data/2.5/air_pollution/history", aq_params).get("list", [])
     aq_rows = [
         {
             "timestamp": pd.to_datetime(r["dt"], unit="s", utc=True).floor("h"),
