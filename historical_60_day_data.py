@@ -112,12 +112,13 @@ def building_history():
 if __name__ == "__main__":
 
     history = building_history()
+ 
     print(history.shape, history["timestamp"].min(), "->", history["timestamp"].max())
     print("targets available:", int(add_Targets(history)["target_temp"].notna().sum()))
     project = hopsworks.login(api_key_value=HOP_KEY)
     featureStore = project.get_feature_store()
-    raw_features = featureStore.get_or_create_feature_group(name="raw_observations", version=1,primary_key=["timestamp"], event_time="timestamp", time_travel_format="HUDI")
-    feat_fg = featureStore.get_or_create_feature_group(name="weather_features", version=1,primary_key=["timestamp"], event_time="timestamp", time_travel_format="HUDI")
+    raw_features = featureStore.get_or_create_feature_group(name="raw_observations", version=2,primary_key=["timestamp"], event_time="timestamp", time_travel_format="HUDI")
+    feat_fg = featureStore.get_or_create_feature_group(name="weather_features", version=2,primary_key=["timestamp"], event_time="timestamp", time_travel_format="HUDI")
     raw_cols = ["timestamp", "temp", "humidity", "wind_speed", "wind_deg", "precip_mm","rain_prob", "uv_index", "aqi_ow", "aqi_aqicn", "aqi_fused"]
     RENAME = {"temp": "weather", "precip_mm": "precipitation", "rain_prob": "rain_probability","aqi_ow": "openweather_aqi", "aqi_aqicn": "aqicn_aqi", "aqi_fused": "fused_aqi","wind_deg": "wind_degree"}
     raw_out = history[raw_cols].rename(columns=RENAME)

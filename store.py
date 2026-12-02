@@ -16,15 +16,21 @@ def get_featurestore():
 
 #raw:Fused row observation,one hour per row , features="Cleaned row with timestamp and derived features"
 def get_featureGroup(feature_store):
-    raw_features = feature_store.get_or_create_feature_group(name="raw_observations",version=1,primary_key=["timestamp"],event_time="timestamp",time_travel_format="HUDI")
-    features = feature_store.get_or_create_feature_group(name="weather_features",version=1,primary_key=["timestamp"],event_time="timestamp",time_travel_format="HUDI")
+    raw_features = feature_store.get_or_create_feature_group(name="raw_observations",version=2,primary_key=["timestamp"],event_time="timestamp",time_travel_format="HUDI")
+    features = feature_store.get_or_create_feature_group(name="weather_features",version=2,primary_key=["timestamp"],event_time="timestamp",time_travel_format="HUDI")
     return raw_features,features
+
+def to_epoch_ms(series):
+    # If already numeric (e.g., read back from v2 feature store), keep as int64
+    if pd.api.types.is_integer_dtype(series):
+        return series.astype("int64")
+    return (pd.to_datetime(series, utc=True).astype("int64") // 10**6).astype("int64")
 
 def type_fix(data):
     data = data.copy()
     for c in data.columns:
         if c == "timestamp":
-            data[c] = pd.to_datetime(data[c],utc=True)
+            data[c] = to_epoch_ms(data[c])
         elif c in Cols: 
             data[c] = pd.to_numeric(data[c], errors="coerce").astype("Int64")
         elif pd.api.types.is_bool_dtype(data[c]) or pd.api.types.is_datetime64_any_dtype(data[c]):
@@ -38,7 +44,7 @@ def type_fix(data):
 
 def match_database_schema(feature_group, data):
     data = type_fix(data)
-    for f in feature_group.features:
+    for f in feature_group.columns:
         if f.name in data.columns:
             if f.type == "timestamp":
                 data[f.name] = pd.to_datetime(data[f.name], utc=True)
@@ -47,11 +53,10 @@ def match_database_schema(feature_group, data):
             elif f.type == "float":
                 data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("float32")
             elif f.type == "bigint":
-                data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("Int64")
+                data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("int64" if f.name == "timestamp" else "Int64")
             elif f.type == "int":
                 data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("Int32")
     return data
-
 
 def safe(fn, name):
     """A failed source returns None; the fusion and imputation steps handle the gap."""
@@ -91,7 +96,7 @@ def run():
 
     try:
         history = raw_Features.read()
-        history["timestamp"] = pd.to_datetime(history["timestamp"], utc=True)
+        history["timestamp"] = pd.to_datetime(history["timestamp"], unit="ms", utc=True)
         cutoff = pd.to_datetime(data["timestamp"].iloc[0], utc=True) - pd.Timedelta(hours=48)
         history = history[history["timestamp"] >= cutoff]
     except Exception as e:
