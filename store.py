@@ -47,7 +47,7 @@ def match_database_schema(feature_group, data):
     for f in feature_group.columns:
         if f.name in data.columns:
             if f.type == "timestamp":
-                data[f.name] = pd.to_datetime(data[f.name], utc=True)
+                data[f.name] = pd.to_datetime(data[f.name], unit="ms", utc=True)
             elif f.type == "double":
                 data[f.name] = pd.to_numeric(data[f.name], errors="coerce").astype("float64")
             elif f.type == "float":
@@ -59,7 +59,6 @@ def match_database_schema(feature_group, data):
     return data
 
 def safe(fn, name):
-    """A failed source returns None; the fusion and imputation steps handle the gap."""
     try:
         return fn()
     except Exception as e:
@@ -68,7 +67,6 @@ def safe(fn, name):
 
 
 def insert_with_retry(feature_group, df, tries=3):
-    """Retry on Hopsworks connection or job errors (Kafka timeouts, failed materialization)."""
     for attempt in range(tries):
         try:
             return feature_group.insert(match_database_schema(feature_group, df), wait=True)
