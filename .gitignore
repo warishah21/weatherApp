@@ -5,3 +5,4 @@ venv/
 secrets.toml
 __pycache__/
 *.pyc
+models/

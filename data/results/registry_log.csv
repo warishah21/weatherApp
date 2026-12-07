@@ -1,0 +1,9 @@
+time,feature,model,new_skill,current_skill,action,version
+2026-12-06T11:29:33.915978+00:00,weather,ridge,0.06369006275777012,,registered,1
+2026-12-06T11:29:45.486233+00:00,humidity,sarimax,0.09890692328933204,,registered,1
+2026-12-06T11:29:57.585098+00:00,wind_speed,sarimax,0.02111040708327694,,registered,1
+2026-12-06T11:30:11.127857+00:00,wind_degree,random_forest,0.01731417396586199,,registered,1
+2026-12-06T11:30:23.158341+00:00,precipitation,sarimax,0.0,,registered,1
+2026-12-06T11:30:36.683310+00:00,rain_probability,sarimax,0.010413544756747717,,registered,1
+2026-12-06T11:30:49.389941+00:00,uv_index,lstm,-0.03507200159549617,,registered,1
+2026-12-06T11:31:01.275479+00:00,fused_aqi,lstm,0.041952946702847105,,registered,1

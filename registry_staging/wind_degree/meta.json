@@ -1,0 +1,14 @@
+{
+  "target": "wind_degree",
+  "model": "random_forest",
+  "horizon_hours": 24,
+  "metrics": {
+    "rmse": 54.098187730805904,
+    "mae": 36.48874953476915,
+    "naive_rmse": 55.051356494203226,
+    "skill": 0.01731417396586199,
+    "evaluable": 1.0,
+    "r2": 0.4441275672041581
+  },
+  "trained_at": "2026-12-06T11:29:57.888807+00:00"
+}

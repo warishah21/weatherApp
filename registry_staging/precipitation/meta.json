@@ -1,0 +1,13 @@
+{
+  "target": "precipitation",
+  "model": "sarimax",
+  "horizon_hours": 24,
+  "metrics": {
+    "rmse": 0.0032365172255671,
+    "mae": 0.0032365172255671,
+    "naive_rmse": 0.0,
+    "skill": 0.0,
+    "evaluable": 0.0
+  },
+  "trained_at": "2026-12-06T11:30:11.500654+00:00"
+}
