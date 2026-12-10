@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-08T18:53:35.030266+00:00",
+  "reason": "manual",
+  "train_rows": 1173,
+  "validation_rows": 270,
+  "durations_seconds": {
+    "load data": 0.1,
+    "naive + ridge + random forest": 4.2,
+    "sarimax": 67.4,
+    "lstm": 15.4,
+    "compare": 0.0,
+    "register": 7.2
+  },
+  "warnings": [],
+  "winners": {
+    "weather": "ridge",
+    "humidity": "sarimax",
+    "wind_speed": "sarimax",
+    "wind_degree": "random_forest",
+    "precipitation": "sarimax",
+    "rain_probability": "sarimax",
+    "uv_index": "lstm",
+    "fused_aqi": "lstm"
+  }
+}

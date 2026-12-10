@@ -10,7 +10,6 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-
 from data_preparation import data_preparation, get_feature_columns
 from naive_basline import analysisNaiveBaseline, circular_metrics
 from deltamodel import DeltaModel
@@ -29,20 +28,16 @@ def prepare_inputs(df: pd.DataFrame) -> pd.DataFrame:
         df["is_missing"] = df["is_missing"].astype(int)
     return df
 
-
 def score(target: str, y_true: pd.Series, y_pred: np.ndarray) -> dict:
     if target == "wind_degree":
         return circular_metrics(y_true, pd.Series(np.asarray(y_pred) % 360, index=y_true.index))
-    return {"mae": mean_absolute_error(y_true, y_pred),
-            "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
-            "r2": r2_score(y_true, y_pred)}
+    return {"mae": mean_absolute_error(y_true, y_pred),"rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),"r2": r2_score(y_true, y_pred)}
 
 
 def build_models():
     ridge = GridSearchCV(Pipeline([("scale", StandardScaler()), ("model", Ridge())]),param_grid={"model__alpha": [0.1, 1, 10, 100]},cv=TimeSeriesSplit(n_splits=3),scoring="neg_root_mean_squared_error")
     rf = RandomForestRegressor(n_estimators=200, max_depth=6, min_samples_leaf=10,max_features=0.5, random_state=42, n_jobs=-1)
     return {"ridge": ridge, "random_forest": rf}
-
 
 def run(train_split, validation_split):
     train_split = prepare_inputs(train_split)
@@ -106,5 +101,5 @@ if __name__ == "__main__":
     os.makedirs("models", exist_ok=True)
     for (target, name), model in models.items():
         joblib.dump(model, f"models/{target}_{name}.joblib")
-    print("\nSaved model_results_v1.csv, rf_feature_importances.csv and models/")
+    print("Saved model_results_v1.csv, rf_feature_importances.csv and models/")
 

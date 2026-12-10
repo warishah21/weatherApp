@@ -3,3 +3,5 @@ requests
 pandas
 python-dotenv
 hopsworks[python]
+shap 
+lime

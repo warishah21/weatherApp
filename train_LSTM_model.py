@@ -28,28 +28,26 @@ def sequence_frame(df_all):
 
 
 def make_windows(values: np.ndarray, index: pd.DatetimeIndex, timestamps):
-    """For each timestamp T: the 24 hours ending at T. Returns (X, keep_mask)."""
-    pos = index.get_indexer(pd.DatetimeIndex(timestamps))
-    keep = pos >= sequence_length - 1
-    X = np.stack([values[p - sequence_length + 1:p + 1] for p in pos[keep]]).astype(np.float32)
+    position = index.get_indexer(pd.DatetimeIndex(timestamps))
+    keep = position >= sequence_length - 1
+    X = np.stack([values[p - sequence_length + 1:p + 1] for p in position[keep]]).astype(np.float32)
     return X, keep
 
 
 def build_delta(target, y, base):
-    y, base = np.asarray(y, dtype=float), np.asarray(base, dtype=float)
+    y = np.asarray(y, dtype=float)
+    base =np.asarray(base, dtype=float)
     return circular_delta(y, base) if target == "wind_degree" else y - base
 
-
 def apply_delta(target, base, delta):
-    pred = np.asarray(base, dtype=float) + delta
+    predict = np.asarray(base, dtype=float) + delta
     if target == "wind_degree":
-        return pred % 360
+        return predict % 360
     lo, hi = RANGES.get(target, (None, None))
-    return np.clip(pred, lo, hi) if (lo is not None or hi is not None) else pred
+    return np.clip(predict, lo, hi) if (lo is not None or hi is not None) else predict
 
 
-def fit_lstm(X, y):
-
+def train_lstm(X, y):
     import torch
     import torch.nn as nn
 
@@ -120,7 +118,7 @@ def run(train_split, validation_split, df_all, save_models=True):
         try:
             delta_tr = build_delta(target, train_rows[f"target_{target}"], train_rows[target])
             scale = float(delta_tr.std()) or 1.0 
-            model = fit_lstm(X_tr, (delta_tr / scale).astype(np.float32))
+            model = train_lstm(X_tr, (delta_tr / scale).astype(np.float32))
             delta_va = predict_deltas(model, X_va) * scale
             pred = apply_delta(target, validation_split[target].to_numpy(), delta_va)
             rows.append({"feature": target, "model": "lstm", "n_samples": len(y_true),**score(target, y_true, pred), "note": ""})
