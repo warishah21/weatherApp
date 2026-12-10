@@ -8,4 +8,5 @@ __pycache__/
 models/
 registry_staging/
 cache_weather_featires.pkl
+*.pkl
 data/logs/
