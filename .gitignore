@@ -6,3 +6,5 @@ secrets.toml
 __pycache__/
 *.pyc
 models/
+registry_staging/
+cache_weather_featires.pkl
