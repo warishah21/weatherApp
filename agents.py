@@ -8,15 +8,17 @@ from typing import TypedDict
 import pandas as pd
 from langgraph.graph import END, START, StateGraph
 from dotenv import load_dotenv
-load_dotenv()
 from groq import Groq
 from train_model import prepare_inputs
 import time
 import re
+load_dotenv()
 
 METRICS = ["weather", "humidity", "wind_speed", "wind_degree","precipitation", "rain_probability", "uv_index", "fused_aqi"]
 REPORT_HOUR = 1
 LOGS = "data/logs"
+LOG_BACKEND = os.getenv("LOG_BACKEND","local")
+LOG_GROUP = "agent_logs"
 GROQ_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"] 
 CACHE = "cache_weather_featires.pkl"
 all_Results = "data/results/model_results_all.csv"
@@ -33,15 +35,127 @@ AUDIENCES = ["general public", "sensitive groups", "outdoor workers"]
 
 log= logging.getLogger("agents")
 
+_RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
+_FS = None
+LOG_TABLES = ["forecast_ledger","alerts","agent_calls","agent_failures","agent_state"]
+
+def _feature_Store():
+    global _FS
+    if _FS is None:
+        import hopsworks
+        _FS = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS")).get_feature_store()
+    return _FS
+
+def clean(v):
+    if isinstance(v,float):
+        if not np.isfinite(v):
+            return None
+    return v
+
+def flush_logs(run_time):
+    if LOG_BACKEND != "hopsworks":
+        return
+    rows = []
+    for table in LOG_TABLES:
+        path = f"{LOGS}/{table}.csv"
+        
+        if os.path.exists(path):
+            csv_data = pd.read_csv(path)
+            matching_rows = csv_data[csv_data["time"] == run_time]
+            records = matching_rows.to_dict("records")
+            for record in records:
+                cleaned_row = {"kind": table}
+                for key, value in record.items():
+                    cleaned_row[key] = clean(value)
+                rows.append(cleaned_row)
+
+    if len(rows) == 0:
+        return
+
+    row_ids = []
+    times = []
+    kinds = []
+    json_data_list = []
+
+    for index, row in enumerate(rows):
+        row_ids.append(f"{_RUN_ID}-{index}")
+        times.append(row["time"])
+        kinds.append(row["kind"])
+        
+        details = {}
+        for key, value in row.items():
+            if key != "kind":
+                details[key] = value
+        json_data_list.append(json.dumps(details, default=str))
+
+    final_df = pd.DataFrame({
+        "row_id": row_ids,
+        "time": pd.to_datetime(times, utc=True),
+        "kind": kinds,
+        "data": json_data_list
+    })
+
+    for attempt in (1,2):
+        try:
+            feature_store = _feature_Store()
+            feature_group = feature_store.get_or_create_feature_group(
+                name=LOG_GROUP,
+                version=1,
+                primary_key=["row_id"],
+                event_time="time",
+                time_travel_format="HUDI",
+                description="Agent logs: ledger, alerts, reports, LLM calls, failures, state"
+            )
+            feature_group.insert(final_df, wait=True)
+            return 
+            
+        except Exception as error:
+            short_error = str(error)[:200]
+            log.warning(f"Saving logs failed (attempt {attempt}/2): {short_error}")
+            if attempt == 2:
+                backup_path = f"{LOGS}/unsent_{_RUN_ID}.csv"
+                final_df.to_csv(backup_path, index=False)
+                raise
+            time.sleep(30)
+
+
 def load_memory():
-    path = f"{LOGS}/memory.json"
-    if os.path.exists(path):
-        with open(path, "r") as f:
-            return json.load(f)
-    return {"last_report": None, "alert_keys": []}
+    empty_memory = {"last_report": None,"alert_keys": []}
+    if LOG_BACKEND == "hopsworks":
+        try:
+
+            feature_store = _feature_Store()
+            feature_group = feature_store.get_feature_group(LOG_GROUP, version=1)
+            all_logs = feature_group.read()
+            state_rows = all_logs[all_logs["kind"] == "agent_state"]
+            sorted_states = state_rows.sort_values("time")
+            if len(sorted_states) > 0:
+                latest_json_text = sorted_states["data"].iloc[-1]
+                latest_data = json.loads(latest_json_text)
+                saved_report = latest_data["last_report"]
+                saved_alerts = json.loads(latest_data["alert_keys"])
+
+                return {
+                    "last_report": saved_report,
+                    "alert_keys": saved_alerts
+                }
+
+        except Exception as error:
+            short_error = str(error)[:100]
+            log.warning(f"Could not read the agent state ({short_error}): starting empty")
+
+        return empty_memory
+    local_file_path = f"{LOGS}/memory.json"
+    
+    if os.path.exists(local_file_path):
+        with open(local_file_path, "r") as file:
+            saved_memory = json.load(file)
+            return saved_memory
+    return empty_memory
 
 def load_feature_store():
-    raise NotImplementedError("Feature stor not implemented yet")
+    from data_preparation import load_data      
+    return load_data()
 
 def loadHistory():
     df =None
@@ -49,7 +163,7 @@ def loadHistory():
         try:
             df = load_feature_store()
         except Exception as e:
-            log.warning("feature store not available,using cache",e)
+            log.warning("feature store not available(%s),using cache",e)
     if df is None:
         if not os.path.exists(CACHE):
             raise FileNotFoundError(CACHE,"file not found")
@@ -220,12 +334,12 @@ def callLLM(agent, prompt, run_time):
         pd.DataFrame(rows).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
         return None, None
     
-    client = Groq(api_key=key)
+    client = Groq(api_key=key, timeout=20, max_retries=1)
     for model in GROQ_MODELS:
         start = time.time()
         text, error = "", ""
         try:
-            response = client.chat.completions.create( 
+            response = client.chat.completions.create(
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 max_completion_tokens=1500,
@@ -238,19 +352,16 @@ def callLLM(agent, prompt, run_time):
         except Exception as e:
             error = str(e)[:300]
         os.makedirs(LOGS, exist_ok=True)
-        pathCalls = f"{LOGS}/agent_calls.csv"
-        rowsCalls = [{"time": run_time,"agent": agent,"model": model,"prompt": prompt,"response": text,"latency_s": round(time.time() - start, 2),"status": "failed" if error else "ok","error": error,}]
-        pd.DataFrame(rowsCalls).to_csv(pathCalls, mode="a", header=not os.path.exists(pathCalls), index=False)
-
+        path = f"{LOGS}/agent_calls.csv"
+        pd.DataFrame([{"time": run_time, "agent": agent, "model": model, "prompt": prompt,"response": text, "latency_s": round(time.time() - start, 2),"status": "failed" if error else "ok", "error": error}]).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
         if error:
-            pathFailures = f"{LOGS}/agent_failures.csv"
-            rowsFailure = [{"time": run_time, "agent": agent, "model": model, "error": error}]
-            pd.DataFrame(rowsFailure).to_csv(
-                pathFailures, mode="a", header=not os.path.exists(pathFailures), index=False
-            )
+            os.makedirs(LOGS, exist_ok=True)
+            path = f"{LOGS}/agent_failures.csv"
+            pd.DataFrame([{"time": run_time, "agent": agent, "model": model, "error": error}]).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
             continue
         return text, model
     return None, None
+
 
 
 def parse_messages(text):
@@ -360,7 +471,7 @@ def get_weather_label(metric_type, value):
 
     return "unknown"
 
-severity = {"severe":3,"warning":2,"advisory":3}
+severity = {"severe":3,"warning":2,"advisory":1}
 def format_hazard_name(hazard):
     if hazard == "uv":
         return "UV"
@@ -381,9 +492,9 @@ def buildWeatherReport(run_time,forecast,alerts):
     format_time= shortTime.replace("T"," ")
     temperatureText = formatNumbers(forecast["weather"])
     humidityText = formatNumbers(forecast["humidity"])
-    windSpeedText = formatNumbers(forecast["wind_speed"])
+    windSpeedText = formatNumbers(forecast["wind_speed"],1)
     windDirectionText = compassDirection(forecast["wind_degree"])
-    rainAmountT_ext = formatNumbers(forecast["precipitation"])
+    rainAmountT_ext = formatNumbers(forecast["precipitation"],1)
     rainChanceText = formatNumbers(forecast["rain_probability"])
     uvNumberText = formatNumbers(forecast["uv_index"])
     uvWordText = get_weather_label("uv", forecast["uv_index"])
@@ -414,7 +525,6 @@ def buildWeatherReport(run_time,forecast,alerts):
     return final_report
 
 def build_template_report(run_time, forecast, alerts):
-    # 1. Build the headline based on whether there are active alerts
     if len(alerts) > 0:
         sorted_alerts = sort_alerts_by_severity(alerts)
         most_serious = sorted_alerts[0]
@@ -569,11 +679,18 @@ graph = g.compile()
 def run(at=None):
     now = (at or dt.datetime.now(dt.timezone.utc)).replace(minute=0, second=0, microsecond=0)
     memory = load_memory()
-    final = graph.invoke({"time": now.isoformat(), "memory": memory})
-    os.makedirs(LOGS, exist_ok=True)
-    memory = {"last_report": now.isoformat() if final.get("report") else memory["last_report"],"alert_keys": [a["key"] for a in final.get("alerts", [])]}
-    with open(f"{LOGS}/memory.json", "w") as f:
-        json.dump(memory, f)
+    try:
+        final = graph.invoke({"time": now.isoformat(), "memory": memory})
+        memory = {"last_report": now.isoformat() if final.get("report") else memory["last_report"],"alert_keys": [a["key"] for a in final.get("alerts", [])]}
+        os.makedirs(LOGS, exist_ok=True)
+        with open(f"{LOGS}/memory.json", "w") as f:
+            json.dump(memory, f)
+        if LOG_BACKEND == "hopsworks":            
+            path = f"{LOGS}/agent_state.csv"
+            row = [{"time": now.isoformat(), "last_report": memory["last_report"],"alert_keys": json.dumps(memory["alert_keys"])}]
+            pd.DataFrame(row).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
+    finally:
+        flush_logs(now.isoformat())               
     return final
 
 if __name__ == "__main__":
