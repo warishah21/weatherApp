@@ -37,7 +37,7 @@ def compare(results_dir: str = RESULTS_DIR):
     table = table.sort_values(["feature", "rmse"],
                               key=lambda s: s.map(order) if s.name == "feature" else s)
  
-    # winner per metric among the trained models (naive is the yardstick, not a candidate)
+    
     candidates = table[(table["model"] != "naive") & table["rmse"].notna()]
     winners = candidates.sort_values(["rmse", "mae"]).groupby("feature", as_index=False).first()
     winners["beats_naive"] = winners["beats_naive"].astype(object).where(

@@ -1,7 +1,7 @@
 pandas
 numpy
 scikit-learn
-statsmodel
+statsmodels
 joblib
 python-dotenv
 hopsworks[python]

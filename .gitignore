@@ -1,10 +1,10 @@
 venv/
 .venv/
 .env
-.streamlit/
-secrets.toml
+.streamlit/secrets.toml
 __pycache__/
 *.pyc
+.ipynb_checkpoints/
 models/
 registry_staging/
 cache_weather_featires.pkl
