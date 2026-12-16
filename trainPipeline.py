@@ -80,9 +80,9 @@ def main(register = True, skip=()):
 
     if register:
         import hopsworks
-        import register_models
+        import model_registry
         project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
-        timed("register",lambda: register_models.run_all(project.get_model_registry()),duration)
+        timed("register",lambda: model_registry.run_all(project.get_model_registry()),duration)
     else:
         print("Registry not updated")
     summary = {
