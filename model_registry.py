@@ -28,6 +28,12 @@ def pickCandidate(targets, results, families=None):
     rows = results[(results.feature == targets) & (results.model != "naive") & results["rmse"].notna()]
     if families:
         rows = rows[rows["model"].isin(families)]
+    for _, row in rows.sort_values(["rmse", "mae"]).iterrows():
+        path = os.path.join(MODELS_DIR, f"{targets}_{row['model']}.joblib")
+        if os.path.exists(path):
+            return row, path, naive_rmse
+        print(f"{targets}: {row['model']} has no saved file, trying the next best")
+    return None, None, naive_rmse 
 
 
 def stageArtifact(target,row,path,metrics):
