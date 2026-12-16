@@ -48,7 +48,7 @@ def Project():
     return _PROJECT
 
 def _feature_Store():
-    return _PROJECT.get_feature_store()
+    return Project().get_feature_store()
 
 def readLog(table):
     if LOG_BACKEND == "hopsworks":
