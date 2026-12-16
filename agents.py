@@ -176,8 +176,8 @@ def load_memory():
   return empty
 
 def load_feature_store():
-    from data_preparation import load_data      
-    return load_data()
+    from data_preparation import load_Data      
+    return load_Data()
 
 _FULL = None
 def loadFull():
