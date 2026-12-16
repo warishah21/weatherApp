@@ -12,6 +12,7 @@ from groq import Groq
 from train_model import prepare_inputs
 import time
 import re
+import hopsworks
 load_dotenv()
 
 METRICS = ["weather", "humidity", "wind_speed", "wind_degree","precipitation", "rain_probability", "uv_index", "fused_aqi"]
@@ -32,19 +33,45 @@ USE_CACHE = os.getenv("USE_CACHE") == "1"
 MAX_HOURS=3
 USE_LLM = os.getenv("USE_LLM", "1") == "1"
 AUDIENCES = ["general public", "sensitive groups", "outdoor workers"]
+LIVE = LOG_BACKEND == "hopsworks" 
 
 log= logging.getLogger("agents")
 
 _RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
-_FS = None
+_PROJECT = None
 LOG_TABLES = ["forecast_ledger","alerts","agent_calls","agent_failures","agent_state"]
 
+def Project():
+    global _PROJECT
+    if _PROJECT is None:
+        _PROJECT = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
+    return _PROJECT
+
 def _feature_Store():
-    global _FS
-    if _FS is None:
-        import hopsworks
-        _FS = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS")).get_feature_store()
-    return _FS
+    return _PROJECT.get_feature_store()
+
+def readLog(table):
+    if LOG_BACKEND == "hopsworks":
+        try:
+            fs = _feature_Store()
+            fg = fs.get_feature_group(LOG_GROUP,version=2)
+            df = fg.read()
+        except Exception as e:
+            print("Warning: could not read", LOG_GROUP, str(e)[:100])
+            return pd.DataFrame()
+
+        df = df[df["kind"]==table]
+        df = df.sort_values("time")
+        rows =[]
+        for i in df["data"]:
+            rows.append(json.loads(i))
+        return pd.DataFrame(rows)
+    file_path = os.path.join(LOGS, table + ".csv")
+    if os.path.exists(file_path):
+        return pd.read_csv(file_path)
+    else:
+        return pd.DataFrame()
+
 
 def clean(v):
     if isinstance(v,float):
@@ -118,57 +145,59 @@ def flush_logs(run_time):
                 raise
             time.sleep(30)
 
+def clean_value(v):
+  if v is None:
+    return None
+  if isinstance(v, float) and np.isnan(v):
+    return None
+  return v
 
 def load_memory():
-    empty_memory = {"last_report": None,"alert_keys": []}
-    if LOG_BACKEND == "hopsworks":
-        try:
+  empty = {"last_report": None,"alert_keys": [],"last_drift_check": None,"last_retrain_request": None,}
+  if LOG_BACKEND == "hopsworks":
+    saved = readLog("agent_state")
+    if len(saved) > 0:
+      last = saved.iloc[-1]
 
-            feature_store = _feature_Store()
-            feature_group = feature_store.get_feature_group(LOG_GROUP, version=1)
-            all_logs = feature_group.read()
-            state_rows = all_logs[all_logs["kind"] == "agent_state"]
-            sorted_states = state_rows.sort_values("time")
-            if len(sorted_states) > 0:
-                latest_json_text = sorted_states["data"].iloc[-1]
-                latest_data = json.loads(latest_json_text)
-                saved_report = latest_data["last_report"]
-                saved_alerts = json.loads(latest_data["alert_keys"])
+      alerts = last.get("alert_keys", "[]")
+      if isinstance(alerts, str):
+        alerts = json.loads(alerts)
 
-                return {
-                    "last_report": saved_report,
-                    "alert_keys": saved_alerts
-                }
+      return {"last_report": clean_value(last.get("last_report")),"alert_keys": alerts,"last_drift_check": clean_value(last.get("last_drift_check")),"last_retrain_request": clean_value(last.get("last_retrain_request")),}
+    return empty
 
-        except Exception as error:
-            short_error = str(error)[:100]
-            log.warning(f"Could not read the agent state ({short_error}): starting empty")
-
-        return empty_memory
-    local_file_path = f"{LOGS}/memory.json"
-    
-    if os.path.exists(local_file_path):
-        with open(local_file_path, "r") as file:
-            saved_memory = json.load(file)
-            return saved_memory
-    return empty_memory
+  path = os.path.join(LOGS, "memory.json")
+  if os.path.exists(path):
+    with open(path, "r") as f:
+      data = json.load(f)
+      result = empty.copy()
+      result.update(data)
+      return result
+  return empty
 
 def load_feature_store():
     from data_preparation import load_data      
     return load_data()
 
+_FULL = None
+def loadFull():
+    global _FULL
+    if _FULL is None:
+        df = None
+        if not USE_CACHE:
+            try:
+                df = load_feature_store()
+            except Exception as e:
+                log.warning("feature store not available (%s), using the cache", e)
+        if df is None:
+            if not os.path.exists(CACHE):
+                raise FileNotFoundError(f"{CACHE} not found: run a training script with USE_CACHE=1 first")
+            df = pd.read_pickle(CACHE)
+        _FULL = df.sort_values("timestamp").reset_index(drop=True)
+    return _FULL
+
 def loadHistory():
-    df =None
-    if not USE_CACHE:
-        try:
-            df = load_feature_store()
-        except Exception as e:
-            log.warning("feature store not available(%s),using cache",e)
-    if df is None:
-        if not os.path.exists(CACHE):
-            raise FileNotFoundError(CACHE,"file not found")
-        df =pd.read_pickle(CACHE)
-    return df.sort_values("timestamp").tail(24*7).reset_index(drop=True)
+    return loadFull().tail(24 * 7).reset_index(drop=True)
 
        
 
@@ -193,12 +222,27 @@ def pick_model(metric, best, results):
         return ok.sort_values("rmse").iloc[0]["model"], f"winner {winner} not wired in yet"
     return None, f"no best model winner {winner})"
 
-def predict(m , k,row,feat):
-    m = joblib.load(f"{models_folder}/{m}_{k}.joblib")
-    y = float(np.ravel(m.predict(row[feat]))[0])
+def predict(m ,row,features):
+    y = float(np.ravel(m.predict(row[features]))[0])
     if not np.isfinite(y):
-        raise ValueError("prediction Invalid, infintie number")
+        raise ValueError("not a finite prediction")
     return y
+
+def get_model(metric, best, results):
+    if LIVE:
+        registered = _PROJECT().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
+        folder = registered.download()
+        with open(f"{folder}/meta.json", "r") as f:
+            kind = json.load(f)["model"]
+        with open(f"{folder}/features.json", "r") as f:
+            features = json.load(f)
+        return joblib.load(f"{folder}/model.joblib"), kind, features, ""
+    kind, note = pick_model(metric, best, results)
+    if kind is None:
+        raise ValueError(note)
+    with open(features_json, "r") as f:
+        features = json.load(f)
+    return joblib.load(f"{models_folder}/{metric}_{kind}.joblib"), kind, features, note
 
 def checkLimit(metric, value, current, history):
     notes = []
@@ -215,41 +259,74 @@ def checkLimit(metric, value, current, history):
     return value, "; ".join(notes)
 
 def forecast_Agents(s: State):
-    history = loadHistory()
-    with open(features_json,"r")as f:
-        features = json.load(f)
-    complete = prepare_inputs(history).dropna(subset=features)
-    if complete.empty:
-        raise ValueError("no row has all input features")
-    row = complete.iloc[[-1]]
-    latest = pd.Timestamp(row["timestamp"].iloc[0])
-    age = (pd.Timestamp(s["time"]) - latest).total_seconds() / 3600
-    target_time = (latest + pd.Timedelta(hours=24)).isoformat()
-    age_note = f"features are {age:.0f}h old" if age > MAX_HOURS else ""
-    best = dict(read_csv_or_empty(best_model, ["feature", "model"])[["feature", "model"]].values)
-    results = read_csv_or_empty(all_Results, ["feature", "model", "rmse"])
+  history = loadHistory()
 
-    forecast, rows = {}, []
-    for m in METRICS:
-        current = float(row[m].iloc[0])
-        kind, note = pick_model(m, best, results)
-        try:
-            if kind is None:
-                raise ValueError(note)
-            value, used = predict(m, kind, row, features), kind
-        except Exception as e:
-            log.warning("%s: %s -> using the current value", m, e)
-            value, used, note = current, "naive", f"fallback: {e}"
-        value, check_note = checkLimit(m, value, current, history)
-        note = "; ".join(n for n in (note, check_note, age_note) if n)
-        forecast[m] = value
-        rows.append({"time": s["time"], "target_time": target_time, "metric": m, "model": used,"current": current, "forecast": value, "note": note})
-        log.info("%-17s %-14s now %9.2f -> +24h %9.2f", m, used, current, value)
+  with open(features_json, "r") as f:
+    features = json.load(f)
 
-    os.makedirs(LOGS, exist_ok=True)
-    path = f"{LOGS}/forecast_ledger.csv"
-    pd.DataFrame(rows).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
-    return {"forecast": forecast} 
+  prepared_df = prepare_inputs(history)
+  complete = prepared_df.dropna(subset=features)
+  if complete.empty:
+    raise ValueError("no row has all input features")
+
+  row = complete.iloc[[-1]]
+  latest = pd.Timestamp(row["timestamp"].iloc[0])
+  time_diff = pd.Timestamp(s["time"]) - latest
+  age = time_diff.total_seconds() / 3600
+  target_time = (latest + pd.Timedelta(hours=24)).isoformat()
+
+  age_note = ""
+  if age > MAX_HOURS:
+    age_note = f"features are {age:.0f}h old"
+
+  best_df = read_csv_or_empty(best_model, ["feature", "model"])
+  best = dict(zip(best_df["feature"], best_df["model"]))
+  results = read_csv_or_empty(all_Results, ["feature", "model", "rmse"])
+
+  forecast = {}
+  rows = []
+
+  for m in METRICS:
+    current = float(row[m].iloc[0])
+    kind, note = pick_model(m, best, results)
+
+    try:
+      if kind is None:
+        raise ValueError(note)
+      value = predict(m, kind, row, features)
+      used = kind
+    except Exception as e:
+      log.warning("%s: %s -> using the current value", m, e)
+      value = current
+      used = "naive"
+      note = f"fallback: {e}"
+
+    value, check_note = checkLimit(m, value, current, history)
+    notes_list = []
+    for n in [note, check_note, age_note]:
+      if n:
+        notes_list.append(n)
+    final_note = "; ".join(notes_list)
+
+    forecast[m] = value
+    rows.append({
+        "time": s["time"],
+        "target_time": target_time,
+        "metric": m,
+        "model": used,
+        "current": current,
+        "forecast": value,
+        "note": final_note,
+    })
+    log.info("%-17s %-14s now %9.2f -> +24h %9.2f", m, used, current, value)
+
+  os.makedirs(LOGS, exist_ok=True)
+  path = os.path.join(LOGS, "forecast_ledger.csv")
+  file_exists = os.path.exists(path)
+  pd.DataFrame(rows).to_csv(
+      path, mode="a", header=not file_exists, index=False
+  )
+  return {"forecast": forecast}
 
 def levelFrom(value, steps):
     level = None
@@ -365,13 +442,20 @@ def callLLM(agent, prompt, run_time):
 
 
 def parse_messages(text):
-    data = json.loads(text[text.find("{"): text.rfind("}") + 1])
-    if set(data) != set(AUDIENCES):
-        raise ValueError(f"wrong keys: {sorted(data)}")
-    out = {k: str(v).strip() for k, v in data.items()}
-    if any(not (20 <= len(v) <= 400) for v in out.values()):
-        raise ValueError("a message is too short or too long")
+    start = text.find("{")
+    end = text.rfind("}") + 1
+    data = json.loads(text[start:end])
+    if set(data.keys()) != set(AUDIENCES):
+        raise ValueError("Wrong audience keys: " + str(sorted(data.keys())))
+
+    out = {}
+    for key, value in data.items():
+        out[key] = str(value).strip()
+    for message in out.values():
+        if len(message) < 20 or len(message) > 400:
+            raise ValueError("A message is of invalid length")
     return out
+
 
 
 def LLM_messgges(run_time, hazard, level, value, fixed):
@@ -389,7 +473,6 @@ def LLM_messgges(run_time, hazard, level, value, fixed):
     except Exception as e:
         os.makedirs(LOGS, exist_ok=True)
         path = f"{LOGS}/agent_failures.csv"
-        rows = [{"time": run_time, "agent": "alert", "model": model, "error": f"bad output: {e}"[:300]}]
         pd.DataFrame(rows).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
         return None, None
 
@@ -653,8 +736,271 @@ def reportAgent(state: State):
     log.info("Report (%s)", source)
     return {"report": final_text}
 
+DRIFT_THRESHOLD = 0.25
+MODEL_DRIFT_RATIO = 1.5
+DATA_DRIFT_METRICS = 3
+DRIFT_EVERY_HOURS = 24 
+RETRAIN_COOLDOWN_HOURS = 24
+LIVE_HOURS = 24 * 7 
+MIN_ROWS = 48 
+MODEL_MIN_PAIRS = 24 
+MIN_VALIDATION_RMSE = 0.01 
+TRAIN_WORKFLOW = "daily_training.yml"
+TRAIN_BRANCH = "main"
+DRIFT_COLUMNS = ["time", "metric", "drift_type", "score", "threshold", "drifted", "action", "detail"]
+
+
+def psi_edges(metric, reference):
+    if metric == "wind_degree":
+        edges = np.arange(0, 361, 45, dtype=float)
+    else:
+        edges = np.unique(np.quantile(reference, np.linspace(0, 1, 11)))
+        if len(edges) < 4: 
+            low = reference.min()
+            edges = np.linspace(low, max(reference.max(), low + 1), 6)
+    edges = edges.astype(float)
+    edges[0], edges[-1] = -np.inf, np.inf 
+    return edges
+
+
+def psi(reference, live, edges):
+    def share(x):
+        counts = np.bincount(np.digitize(x, edges[1:-1]), minlength=len(edges) - 1)
+        return np.clip(counts / len(x), 1e-4, None)
+    ref, cur = share(reference), share(live)
+    return float(np.sum((cur - ref) * np.log(cur / ref)))
+
+
+def data_drift(df):
+    from data_preparation import add_targets, split_data 
+    train, _, _ = split_data(add_targets(df))
+    live = df.tail(LIVE_HOURS)
+    scores = {}
+    for m in METRICS:
+        ref, cur = train[m].dropna().to_numpy(float), live[m].dropna().to_numpy(float)
+        if len(ref) >= MIN_ROWS and len(cur) >= MIN_ROWS:
+            scores[m] = (psi(ref, cur, psi_edges(m, ref)), len(ref), len(cur))
+    return scores
+
+
+def validation_rmse(metric, model):
+    if LIVE:
+        try:
+            best = _PROJECT().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
+            return float(best.training_metrics["rmse"])
+        except Exception as e:
+            log.warning("no validation RMSE for %s (%s)", metric, str(e)[:100])
+            return None
+    if os.path.exists(all_Results):
+        r = pd.read_csv(all_Results)
+        r = r[(r["feature"] == metric) & (r["model"] == model)]
+        if len(r):
+            return float(r["rmse"].iloc[0])
+    return None
+
+
+def seconds(timestamps):
+    return ((pd.Series(timestamps) - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)).to_numpy()
+
+
+def model_drift(df):
+    ledger = readLog("forecast_ledger")
+    if ledger.empty:
+        return {}
+    ledger["target_time"] = pd.to_datetime(ledger["target_time"], utc=True)
+    ledger = ledger[ledger["model"] != "naive"].drop_duplicates(["metric", "target_time"], keep="last")
+    newest = df["timestamp"].max()
+    ledger = ledger[(ledger["target_time"] <= newest) &
+                    (ledger["target_time"] >= newest - pd.Timedelta(hours=LIVE_HOURS))]
+    scores = {}
+    for m in METRICS:
+        r = ledger[ledger["metric"] == m]
+        if len(r) < MODEL_MIN_PAIRS:
+            continue
+        truth_by_time = pd.Series(df[m].to_numpy(float), index=seconds(df["timestamp"]))
+        truth_by_time = truth_by_time[~truth_by_time.index.duplicated()]
+        truth = truth_by_time.reindex(seconds(r["target_time"])).to_numpy(float)
+        pred = r["forecast"].to_numpy(float)
+        ok = np.isfinite(truth) & np.isfinite(pred)
+        if ok.sum() < MODEL_MIN_PAIRS:
+            continue
+        err = (truth - pred + 180) % 360 - 180 if m == "wind_degree" else truth - pred
+        recent = float(np.sqrt(np.mean(err[ok] ** 2)))
+        base = validation_rmse(m, r["model"].iloc[-1])
+        if base is None or base < MIN_VALIDATION_RMSE:
+            continue
+        scores[m] = (recent / base, recent, base, int(ok.sum()))
+    return scores
+
+def request_training(reason):
+    token, repo = os.getenv("GITHUB_TOKEN"), os.getenv("GITHUB_REPOSITORY")
+    if not token or not repo:
+        return "not sent (no GITHUB_TOKEN or GITHUB_REPOSITORY)"
+    import requests
+    try:
+        r = requests.post(
+            f"https://api.github.com/repos/{repo}/actions/workflows/{TRAIN_WORKFLOW}/dispatches",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            json={"ref": TRAIN_BRANCH, "inputs": {"reason": reason[:200]}}, timeout=15)
+        return "sent" if r.status_code == 204 else f"failed (HTTP {r.status_code})"
+    except Exception as e:
+        return f"failed ({str(e)[:80]})"
+    
+def alert_team(title, body):
+    if os.getenv("GITHUB_ACTIONS"):
+        print(f"::warning title=Drift detected::{title}")
+    token, repo = os.getenv("GITHUB_TOKEN"), os.getenv("GITHUB_REPOSITORY")
+    if not token or not repo:
+        return "not sent (no GITHUB_TOKEN or GITHUB_REPOSITORY)"
+    import requests
+    try:
+        r = requests.post(f"https://api.github.com/repos/{repo}/issues",headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},json={"title": title, "body": body}, timeout=15)
+        return "sent" if r.status_code == 201 else f"failed (HTTP {r.status_code})"
+    except Exception as e:
+        return f"failed ({str(e)[:80]})"
+    
 def driftAgents(s: State):
-    return {"drift": {}}
+  now = dt.datetime.fromisoformat(s["time"])
+  last = s["memory"].get("last_drift_check")
+  if last:
+    time_since_last = now - dt.datetime.fromisoformat(last)
+    if time_since_last < dt.timedelta(hours=DRIFT_EVERY_HOURS):
+      return {"drift": {"checked": False}}
+
+  data_scores = {}
+  model_scores = {}
+
+  try:
+    df = loadFull()
+    data_scores = data_drift(df)
+    model_scores = model_drift(df)
+  except Exception as e:
+    log.warning("drift check failed: %s", e)
+
+  if not data_scores and not model_scores:
+    log.warning("drift: not enough data")
+    return {"drift": {"checked": False, "error": "not enough data"}}
+
+  rows = []
+  drifted_data = []
+  drifted_model = []
+
+  for m, values in data_scores.items():
+    score, ref_rows, live_rows = values
+    is_drift = score >= DRIFT_THRESHOLD
+    if is_drift:
+      drifted_data.append(m)
+
+    rows.append({
+        "time": s["time"],
+        "metric": m,
+        "drift_type": "data",
+        "score": round(score, 4),
+        "threshold": DRIFT_THRESHOLD,
+        "drifted": is_drift,
+        "action": "none",
+        "detail": f"reference_rows={ref_rows}; live_rows={live_rows}",
+    })
+
+  for m, values in model_scores.items():
+    ratio, recent, base, pairs = values
+    is_drift = ratio >= MODEL_DRIFT_RATIO
+    if is_drift:
+      drifted_model.append(m)
+
+    rows.append({
+        "time": s["time"],
+        "metric": m,
+        "drift_type": "model",
+        "score": round(ratio, 4),
+        "threshold": MODEL_DRIFT_RATIO,
+        "drifted": is_drift,
+        "action": "none",
+        "detail": (
+            f"recent_rmse={recent:.3f}; validation_rmse={base:.3f};"
+            f" forecasts_checked={pairs}"
+        ),
+    })
+
+  retrain_requested = False
+  if drifted_model or drifted_data:
+    status = "flagged"
+  else:
+    status = "none"
+
+  if drifted_model or len(drifted_data) >= DATA_DRIFT_METRICS:
+    asked = s["memory"].get("last_retrain_request")
+    in_cooldown = False
+
+    if asked:
+      time_since_request = now - dt.datetime.fromisoformat(asked)
+      if time_since_request < dt.timedelta(hours=RETRAIN_COOLDOWN_HOURS):
+        in_cooldown = True
+
+    if in_cooldown:
+      status = "flagged (retraining cooldown)"
+    else:
+      model_text = drifted_model if drifted_model else "none"
+      data_text = drifted_data if drifted_data else "none"
+      reason = f"drift: model {model_text}, data {data_text}"
+
+      sent = request_training(reason)
+      retrain_requested = sent == "sent"
+      body_lines = []
+      for r in rows:
+        if r["drifted"]:
+          line = (
+              f"- {r['metric']} ({r['drift_type']} drift): score {r['score']}"
+              f" (threshold {r['threshold']}), {r['detail']}"
+          )
+          body_lines.append(line)
+      body = "\n".join(body_lines)
+
+      email_subject = f"Drift detected: {reason}"
+      email_message = (
+          f"KARACHI forecasting system,"
+          f" {s['time']}\n\n{body}\n\nExtra training run: {sent}"
+      )
+      team = alert_team(email_subject, email_message)
+
+      status = f"retraining {sent}; team alert {team}"
+
+  for r in rows:
+    if r["drifted"]:
+      r["action"] = status
+
+  os.makedirs(LOGS, exist_ok=True)
+  path = os.path.join(LOGS, "drift_log.csv")
+  file_exists = os.path.exists(path)
+  pd.DataFrame(rows, columns=DRIFT_COLUMNS).to_csv(
+      path, mode="a", header=not file_exists, index=False
+  )
+
+  log.info(
+      "drift: data %s | model %s | %s",
+      drifted_data or "ok",
+      drifted_model or "ok",
+      status,
+  )
+  data_summary = {}
+  for m, v in data_scores.items():
+    data_summary[m] = v[0]
+
+  model_summary = {}
+  for m, v in model_scores.items():
+    model_summary[m] = v[0]
+
+  return {
+      "drift": {
+          "checked": True,
+          "data": data_summary,
+          "model": model_summary,
+          "drifted_data": drifted_data,
+          "drifted_model": drifted_model,
+          "retrain": status,
+          "retrain_requested": retrain_requested,
+      }
+  }
 
 def next_step(s: State):
     now = dt.datetime.fromisoformat(s["time"])
@@ -668,7 +1014,6 @@ g.add_node("forecast", forecast_Agents)
 g.add_node("alert", alertAgents)
 g.add_node("report", reportAgent)
 g.add_node("drift", driftAgents)
-
 g.add_edge(START, "forecast")
 g.add_edge("forecast", "alert")
 g.add_conditional_edges("alert", next_step, {"report": "report", "drift": "drift"})

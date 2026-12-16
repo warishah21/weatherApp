@@ -5,7 +5,6 @@ venv/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
-models/
 registry_staging/
 cache_weather_featires.pkl
 *.pkl

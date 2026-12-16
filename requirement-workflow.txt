@@ -2,3 +2,8 @@ requests
 pandas
 python-dotenv
 hopsworks[python]
+numpy
+scikit-learn
+joblib
+langgraph
+groq
