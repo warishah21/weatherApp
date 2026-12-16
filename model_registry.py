@@ -26,7 +26,7 @@ def calculate_skill(rmse, naive_rmse):
 def pickCandidate(targets,results):
     naive_rmse=float(results[(results.feature == targets) & (results.model == "naive")]["rmse"].iloc[0])
     rows = results[(results.feature == targets) & (results.model!="naive") & results["rmse"].notna()]
-    for i,row in rows.sort_values(["rmse","mae"]).iterrows():
+    for _,row in rows.sort_values(["rmse","mae"]).iterrows():
         path=os.path.join(MODELS_DIR,f"{targets}_{row['model']}.joblib")
         if os.path.exists(path):
             return row,path,naive_rmse
@@ -92,20 +92,24 @@ def run_registry(model_registry, dry_run=False):
         action = ("would register" if dry_run and register else "registered" if register else "kept current")
         cur_txt = "-" if currentSkill is None else f"{currentSkill:.3f}"
         print(f"{target}: {row['model']} skill {newSkill:.3f} (current {cur_txt}) -> {action} ({reason})")
-        log_entries.append({"time": dt.datetime.now(dt.timezone.utc).isoformat(), "feature": target,
-                    "model": row["model"], "new_skill": newSkill, "current_skill": currentSkill,
-                    "action": action, "version": version})
+        log_entries.append({"time": dt.datetime.now(dt.timezone.utc).isoformat(), "feature": target,"model": row["model"], "new_skill": newSkill, "current_skill": currentSkill,"action": action, "version": version})
  
     if not dry_run and log_entries:
         pd.DataFrame(log_entries).to_csv(LOG_FILE, mode="a", index=False, header=not os.path.exists(LOG_FILE))
     return log_entries
  
  
+def run_all(model_registry, dry_run=False):
+    log = run_registry(model_registry, dry_run)
+    log += run_registry(model_registry, dry_run, prefix="live", families=CLASSICAL_MODELS)
+    return log
+
+
 if __name__ == "__main__":
     import hopsworks
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="print decisions, register nothing")
     args = parser.parse_args()
     project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
-    run_registry(project.get_model_registry(), dry_run=args.dry_run)
+    run_all(project.get_model_registry(), dry_run=args.dry_run)
  

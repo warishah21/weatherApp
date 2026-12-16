@@ -79,10 +79,16 @@ def main(register = True, skip=()):
     print(winners[["feature", "model", "rmse", "mae", "beats_naive"]].round(3).to_string(index=False))
 
     if register:
+        import importlib.util
         import hopsworks
-        import model_registry
+
+        spec = importlib.util.spec_from_file_location("local_model_registry", "model_registry.py")
+        model_registry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(model_registry)
+
         project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
-        timed("register",lambda: model_registry.run_all(project.get_model_registry()),duration)
+        timed("register", lambda: model_registry.run_all(project.get_model_registry()), duration)
+
     else:
         print("Registry not updated")
     summary = {
