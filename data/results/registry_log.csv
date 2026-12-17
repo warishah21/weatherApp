@@ -1,0 +1,17 @@
+time,feature,model,new_skill,current_skill,action,version
+2026-12-17T21:29:16.892872+00:00,forecast_weather,lstm,-0.020933879964432522,,registered,1
+2026-12-17T21:29:29.028675+00:00,forecast_humidity,sarimax,0.06729813226640347,,registered,1
+2026-12-17T21:29:41.718099+00:00,forecast_wind_speed,ridge,0.16638115271783616,,registered,1
+2026-12-17T21:29:58.364923+00:00,forecast_wind_degree,random_forest,0.04380550987355514,,registered,1
+2026-12-17T21:30:18.941550+00:00,forecast_precipitation,sarimax,0.2749046727274461,,registered,1
+2026-12-17T21:30:30.842817+00:00,forecast_rain_probability,sarimax,0.2227387383751842,,registered,1
+2026-12-17T21:30:42.923387+00:00,forecast_uv_index,lstm,0.009223685912030821,,registered,1
+2026-12-17T21:30:56.108271+00:00,forecast_fused_aqi,ridge,0.08978502458559934,,registered,1
+2026-12-17T21:31:09.778061+00:00,live_weather,ridge,-0.07087735018843055,,registered,1
+2026-12-17T21:31:25.024625+00:00,live_humidity,random_forest,0.04078781568859979,,registered,1
+2026-12-17T21:31:40.930455+00:00,live_wind_speed,ridge,0.16638115271783616,,registered,1
+2026-12-17T21:31:55.988347+00:00,live_wind_degree,random_forest,0.04380550987355514,,registered,1
+2026-12-17T21:32:24.552058+00:00,live_precipitation,random_forest,0.186554291773123,,registered,1
+2026-12-17T21:32:38.358285+00:00,live_rain_probability,ridge,0.17995296612986145,,registered,1
+2026-12-17T21:32:52.272388+00:00,live_uv_index,ridge,-0.01687589551577351,,registered,1
+2026-12-17T21:33:04.969435+00:00,live_fused_aqi,ridge,0.08978502458559934,,registered,1

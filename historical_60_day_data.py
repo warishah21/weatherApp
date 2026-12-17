@@ -37,7 +37,7 @@ def get_data(url, params, retries=3):
 
 #fetch historical weather data form openmeteo
 def weatherBackfill():
-    parameters = {"latitude": Latitude, "longitude":Longitude, "past_days": 60, "forecast_days":1, "timezone":"UTC", "wind_speed_unit":"ms", "hourly": ",".join(["temperature_2m", "relative_humidity_2m","wind_speed_10m","wind_direction_10m", "precipitation", "uv_index", "precipitation_probability"])}
+    parameters = {"latitude": Latitude, "longitude":Longitude, "past_days": 90, "forecast_days":1, "timezone":"UTC", "wind_speed_unit":"ms", "hourly": ",".join(["temperature_2m", "relative_humidity_2m","wind_speed_10m","wind_direction_10m", "precipitation", "uv_index", "precipitation_probability"])}
     json_response = get_data("https://api.open-meteo.com/v1/forecast",parameters)
     hourly = json_response.get("hourly",{})
     weather_Data = {        

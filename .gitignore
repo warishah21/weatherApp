@@ -6,6 +6,7 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 registry_staging/
-cache_weather_featires.pkl
+cache_Old.pkl
 *.pkl
 data/logs/
+models/
