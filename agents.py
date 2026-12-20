@@ -224,7 +224,8 @@ def pick_model(metric, best, results):
     return None, f"no best model winner {winner})"
 
 def predict(model, row, features):
-    y = float(np.ravel(model.predict(row[features]))[0])
+    # model: fitted DeltaModel / sklearn estimator; row: 1-row DataFrame; features: list of column names
+    y = float(np.ravel(model.predict(row[list(features)]))[0])
     if not np.isfinite(y):
         raise ValueError("not a finite prediction")
     return y
@@ -289,14 +290,11 @@ def forecast_Agents(s: State):
 
   for m in METRICS:
     current = float(row[m].iloc[0])
-    kind, note = pick_model(m, best, results)
+    note = ""
 
     try:
-        if kind is None:
-            raise ValueError(note)
-
-        model = joblib.load(f"{models_folder}/{m}_{kind}.joblib")
-        value = predict(model, row, features)
+        model, kind, m_features, note = get_model(m, best, results)
+        value = predict(model, row, m_features)
         used = kind
 
     except Exception as e:
@@ -811,7 +809,7 @@ def data_drift(df):
 def validation_rmse(metric, model):
     if LIVE:
         try:
-            best = _PROJECT().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
+            best = Project().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
             return float(best.training_metrics["rmse"])
         except Exception as e:
             log.warning("no validation RMSE for %s (%s)", metric, str(e)[:100])
