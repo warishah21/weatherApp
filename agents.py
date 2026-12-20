@@ -39,7 +39,7 @@ log= logging.getLogger("agents")
 
 _RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
 _PROJECT = None
-LOG_TABLES = ["forecast_ledger","alerts","agent_calls","agent_failures","agent_state"]
+LOG_TABLES = ["forecast_ledger","alerts","reports","agent_calls","agent_failures","agent_state","drift_log"]
 
 def Project():
     global _PROJECT
@@ -54,7 +54,7 @@ def readLog(table):
     if LOG_BACKEND == "hopsworks":
         try:
             fs = _feature_Store()
-            fg = fs.get_feature_group(LOG_GROUP,version=2)
+            fg = fs.get_feature_group(LOG_GROUP,version=1)
             df = fg.read()
         except Exception as e:
             print("Warning: could not read", LOG_GROUP, str(e)[:100])
@@ -222,15 +222,17 @@ def pick_model(metric, best, results):
         return ok.sort_values("rmse").iloc[0]["model"], f"winner {winner} not wired in yet"
     return None, f"no best model winner {winner})"
 
-def predict(m ,row,features):
-    y = float(np.ravel(m.predict(row[features]))[0])
+def predict(model, row, features):
+    y = float(np.ravel(model.predict(row[features]))[0])
+
     if not np.isfinite(y):
         raise ValueError("not a finite prediction")
+
     return y
 
 def get_model(metric, best, results):
     if LIVE:
-        registered = _PROJECT().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
+        registered = Project().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
         folder = registered.download()
         with open(f"{folder}/meta.json", "r") as f:
             kind = json.load(f)["model"]
@@ -291,15 +293,18 @@ def forecast_Agents(s: State):
     kind, note = pick_model(m, best, results)
 
     try:
-      if kind is None:
-        raise ValueError(note)
-      value = predict(m, kind, row, features)
-      used = kind
+        if kind is None:
+            raise ValueError(note)
+
+        model = joblib.load(f"{models_folder}/{m}_{kind}.joblib")
+        value = predict(model, row, features)
+        used = kind
+
     except Exception as e:
-      log.warning("%s: %s -> using the current value", m, e)
-      value = current
-      used = "naive"
-      note = f"fallback: {e}"
+        log.warning("%s: %s -> using current value", m, e)
+        value = current
+        used = "naive"
+        note = f"fallback: {e}"
 
     value, check_note = checkLimit(m, value, current, history)
     notes_list = []

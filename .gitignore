@@ -10,3 +10,4 @@ cache_Old.pkl
 *.pkl
 data/logs/
 models/
+frontend/.streamlit/secrets.toml
