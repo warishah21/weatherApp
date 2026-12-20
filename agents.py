@@ -263,11 +263,28 @@ def checkLimit(metric, value, current, history):
 def forecast_Agents(s: State):
   history = loadHistory()
 
-  with open(features_json, "r") as f:
-    features = json.load(f)
+  best_df = read_csv_or_empty(best_model, ["feature", "model"])
+  best = dict(zip(best_df["feature"], best_df["model"]))
+  results = read_csv_or_empty(all_Results, ["feature", "model", "rmse"])
+
+  # load every metric's model first (registry when LIVE, local files otherwise)
+  loaded = {}
+  load_errors = {}
+  for m in METRICS:
+    try:
+      loaded[m] = get_model(m, best, results)
+    except Exception as e:
+      load_errors[m] = e
+      log.warning("%s: could not load model: %s", m, e)
+
+  needed = []
+  for _model, _kind, _features, _note in loaded.values():
+    for c in _features:
+      if c not in needed:
+        needed.append(c)
 
   prepared_df = prepare_inputs(history)
-  complete = prepared_df.dropna(subset=features)
+  complete = prepared_df.dropna(subset=needed) if needed else prepared_df
   if complete.empty:
     raise ValueError("no row has all input features")
 
@@ -281,10 +298,6 @@ def forecast_Agents(s: State):
   if age > MAX_HOURS:
     age_note = f"features are {age:.0f}h old"
 
-  best_df = read_csv_or_empty(best_model, ["feature", "model"])
-  best = dict(zip(best_df["feature"], best_df["model"]))
-  results = read_csv_or_empty(all_Results, ["feature", "model", "rmse"])
-
   forecast = {}
   rows = []
 
@@ -293,7 +306,9 @@ def forecast_Agents(s: State):
     note = ""
 
     try:
-        model, kind, m_features, note = get_model(m, best, results)
+        if m not in loaded:
+            raise load_errors[m]
+        model, kind, m_features, note = loaded[m]
         value = predict(model, row, m_features)
         used = kind
 
