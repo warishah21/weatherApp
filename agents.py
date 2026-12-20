@@ -33,8 +33,9 @@ USE_CACHE = os.getenv("USE_CACHE") == "1"
 MAX_HOURS=3
 USE_LLM = os.getenv("USE_LLM", "1") == "1"
 AUDIENCES = ["general public", "sensitive groups", "outdoor workers"]
-LIVE = LOG_BACKEND == "hopsworks" 
-
+# LIVE = LOG_BACKEND == "hopsworks" 
+# Model configuration
+LIVE = True
 log= logging.getLogger("agents")
 
 _RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
@@ -224,10 +225,8 @@ def pick_model(metric, best, results):
 
 def predict(model, row, features):
     y = float(np.ravel(model.predict(row[features]))[0])
-
     if not np.isfinite(y):
         raise ValueError("not a finite prediction")
-
     return y
 
 def get_model(metric, best, results):
@@ -463,23 +462,44 @@ def parse_messages(text):
 
 
 
+
 def LLM_messgges(run_time, hazard, level, value, fixed):
     prompt = (
         f"Hazard: {hazard}, level: {level}, forecast value: {value:.1f}, valid in 24 hours.\n"
         "Rewrite the three alert messages below in clear, friendly language. Keep every number and "
         "every piece of advice the same, add no new advice, and use at most two sentences each.\n"
         'Return only JSON with exactly these keys: "general public", "sensitive groups", '
-        '"outdoor workers".\n\n' + json.dumps(fixed, indent=1))
+        '"outdoor workers".\n\n' + json.dumps(fixed, indent=1)
+    )
+
     text, model = callLLM("alert", prompt, run_time)
+
     if text is None:
         return None, None
+
     try:
         return parse_messages(text), model
+
     except Exception as e:
         os.makedirs(LOGS, exist_ok=True)
         path = f"{LOGS}/agent_failures.csv"
-        pd.DataFrame(rows).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
+
+        rows = [{
+            "time": run_time,
+            "agent": "alert",
+            "model": model or "",
+            "error": str(e)[:300]
+        }]
+
+        pd.DataFrame(rows).to_csv(
+            path,
+            mode="a",
+            header=not os.path.exists(path),
+            index=False
+        )
+
         return None, None
+
 
 
 def alertAgents(s: State):
