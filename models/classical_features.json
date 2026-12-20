@@ -1,1 +1,0 @@
-["weather", "humidity", "wind_speed", "wind_degree", "precipitation", "rain_probability", "uv_index", "fused_aqi", "is_missing", "hour", "weekday", "weather_diff3", "weather_avg6", "weather_avg24", "humidity_diff3", "humidity_avg6", "humidity_avg24", "fused_aqi_diff3", "fused_aqi_avg6", "fused_aqi_avg24", "wind_dir_sin", "wind_dir_cos"]

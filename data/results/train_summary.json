@@ -1,15 +1,15 @@
 {
-  "started_at": "2026-12-17T21:27:04.700834+00:00",
+  "started_at": "2026-12-20T16:28:45.425810+00:00",
   "reason": "manual",
   "train_rows": 1725,
   "validation_rows": 407,
   "durations_seconds": {
-    "load data": 6.5,
-    "naive + ridge + random forest": 3.7,
-    "sarimax": 95.4,
-    "lstm": 12.0,
-    "compare": 0.0,
-    "register": 241.2
+    "load data": 0.1,
+    "naive + ridge + random forest": 8.8,
+    "sarimax": 213.3,
+    "lstm": 39.4,
+    "compare": 0.2,
+    "register": 12.6
   },
   "warnings": [],
   "winners": {

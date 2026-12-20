@@ -1,9 +1,3 @@
 streamlit>=1.40
-requests
 pandas
-python-dotenv
 hopsworks[python]
-shap 
-lime
-statsmodels
-torch

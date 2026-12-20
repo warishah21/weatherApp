@@ -1,4 +1,4 @@
-name: Daily  Training
+name: Daily Training
 on:
   schedule:
     - cron: "40 2 * * *"
@@ -6,7 +6,7 @@ on:
     inputs:
       reason:
         description: "Why training was started (for example: drift)"
-        requried: false
+        required: false
         default: "manual"
 
 concurrency:

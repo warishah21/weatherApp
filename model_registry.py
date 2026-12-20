@@ -40,7 +40,7 @@ def stageArtifact(target,row,path,metrics):
     folder = os.path.join(STAGING_DIR,target)
     shutil.rmtree(folder,ignore_errors=True)
     os.makedirs(folder)
-    shutil.copy(path, folder)
+    shutil.copy(path,os.path.join(folder,"model.joblib"))
     if os.path.exists("deltamodel.py"):
         shutil.copy("deltamodel.py",folder)
     featureFile=os.path.join(MODELS_DIR,"classical_features.json")
