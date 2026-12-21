@@ -177,9 +177,17 @@ def page_forecast():
         st.info("The chart is not available right now.")
     else:
         past = feats.set_index(pd.DatetimeIndex(feats["timestamp"].map(karachi)))[metric].tail(72).rename("Measured")
-        fc = ledger[ledger["metric"] == metric].drop_duplicates("target_time")
+        fc = ledger[ledger["metric"] == metric].drop_duplicates("target_time").sort_values("target_time")
         ahead = pd.Series(fc["forecast"].to_numpy(), index=pd.DatetimeIndex(fc["target_time"].map(karachi)), name="Forecast")
+        
+        # Bridge the gap by starting the Forecast line at the latest Measured point
+        if len(past) and len(ahead):
+            bridge = pd.Series([past.iloc[-1]], index=[past.index[-1]], name="Forecast")
+            ahead = pd.concat([bridge, ahead])
+            ahead = ahead[~ahead.index.duplicated(keep="last")]
+
         st.line_chart(pd.concat([past, ahead], axis=1).sort_index(), color=["#2F6BFF", "#D8CBB3"])
+
     with st.expander("How this forecast was made"):
         table = run.reset_index()
         st.dataframe(pd.DataFrame({"Measure": table["metric"].map(NAMES), "Now": table["current"].round(1),
