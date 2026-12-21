@@ -231,11 +231,16 @@ def get_model(metric, best, results):
     if LIVE:
         registered = Project().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
         folder = registered.download()
-        with open(f"{folder}/meta.json","r") as f:
+        base = Path(folder)
+        meta_path = next(base.rglob("meta.json"))
+        features_path = next(base.rglob("features.json"))
+        model_path = next(base.rglob("*joblib"))
+        
+        with open(meta_path, "r") as f:
             kind = json.load(f)["model"]
-        with open(f"{folder}/features.json","r") as f:
+        with open(features_path, "r") as f:
             features = json.load(f)
-        return joblib.load(f"{folder}/model.joblib"), kind, features, ""
+        return joblib.load(model_path), kind, features, ""
     kind, note = pick_model(metric, best, results)
     if kind is None:
         raise ValueError(note)

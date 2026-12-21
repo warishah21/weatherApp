@@ -256,7 +256,7 @@ def page_agents():
 
 
 def show_images(folder, pattern, label):
-    files = sorted(glob.glob(f"{folder}/{pattern}"))
+    files = sorted(glob.glob(os.path.join(folder, pattern)))
     if not files:
         st.info(f"No {label} yet.")
         return
@@ -265,9 +265,21 @@ def show_images(folder, pattern, label):
         stem = os.path.basename(path).rsplit(".", 1)[0]
         for prefix in ("shap_", "lime_"):
             stem = stem.removeprefix(prefix)
-        return NAMES.get(stem, stem.replace("_", " ").capitalize())
+        # Safely handle NAMES even if it's None or not a dict
+        if isinstance(NAMES, dict) and stem in NAMES:
+            return NAMES[stem]
+        return stem.replace("_", " ").capitalize()
 
-    st.image(st.selectbox(label, files, format_func=nice))
+    selected = st.selectbox(label, files, format_func=nice)
+    
+    if selected and os.path.getsize(selected) > 0:
+        try:
+            st.image(selected)
+        except Exception as e:
+            st.error(f"Could not load image `{os.path.basename(selected)}`: {e}")
+    else:
+        st.warning(f"Image file `{os.path.basename(selected)}` is empty (0 bytes).")
+
 
 
 def page_explain():
