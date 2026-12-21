@@ -256,29 +256,35 @@ def page_agents():
 
 
 def show_images(folder, pattern, label):
-    files = sorted(glob.glob(os.path.join(folder, pattern)))
+    files = sorted(glob.glob(os.path.join(str(folder), pattern)))
     if not files:
         st.info(f"No {label} yet.")
         return
 
     def nice(path):
-        stem = os.path.basename(path).rsplit(".", 1)[0]
-        for prefix in ("shap_", "lime_"):
-            stem = stem.removeprefix(prefix)
-        # Safely handle NAMES even if it's None or not a dict
-        if isinstance(NAMES, dict) and stem in NAMES:
-            return NAMES[stem]
-        return stem.replace("_", " ").capitalize()
-
-    selected = st.selectbox(label, files, format_func=nice)
-    
-    if selected and os.path.getsize(selected) > 0:
         try:
-            st.image(selected)
-        except Exception as e:
-            st.error(f"Could not load image `{os.path.basename(selected)}`: {e}")
+            stem = os.path.basename(str(path)).rsplit(".", 1)[0]
+            for prefix in ("shap_", "lime_"):
+                stem = stem.removeprefix(prefix)
+            # Uses globals().get("NAMES") so it won't crash if NAMES is undefined
+            names_map = globals().get("NAMES")
+            if isinstance(names_map, dict) and stem in names_map:
+                return str(names_map[stem])
+            return stem.replace("_", " ").capitalize()
+        except Exception:
+            return str(path)
+
+    selected = st.selectbox(
+        label, 
+        files, 
+        format_func=nice, 
+        key=f"select_{label}_{pattern}"
+    )
+
+    if selected and os.path.getsize(selected) > 0:
+        st.image(selected)
     else:
-        st.warning(f"Image file `{os.path.basename(selected)}` is empty (0 bytes).")
+        st.warning(f"Image file `{os.path.basename(selected)}` is empty.")
 
 
 

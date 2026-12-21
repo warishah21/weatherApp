@@ -129,7 +129,6 @@ def flush_logs(run_time):
                 version=1,
                 primary_key=["row_id"],
                 event_time="time",
-                time_travel_format="HUDI",
                 description="Agent logs: ledger, alerts, reports, LLM calls, failures, state"
             )
             feature_group.insert(final_df, wait=True)
