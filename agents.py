@@ -235,7 +235,7 @@ def get_model(metric, best, results):
             kind = json.load(f)["model"]
         with open(f"{folder}/features.json","r") as f:
             features = json.load(f)
-        return joblib.load(f"{folder}/modeljoblib"), kind, features, ""
+        return joblib.load(f"{folder}/model.joblib"), kind, features, ""
     kind, note = pick_model(metric, best, results)
     if kind is None:
         raise ValueError(note)
@@ -759,7 +759,7 @@ LIVE_HOURS = 24 * 7
 MIN_ROWS = 48 
 MODEL_MIN_PAIRS = 24 
 MIN_VALIDATION_RMSE = 0.01 
-TRAIN_WORKFLOW = "daily_training.yml"
+TRAIN_WORKFLOW = "model_training.yml"
 TRAIN_BRANCH = "main"
 DRIFT_COLUMNS = ["time", "metric", "drift_type", "score", "threshold", "drifted", "action", "detail"]
 
