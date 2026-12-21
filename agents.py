@@ -13,6 +13,7 @@ from train_model import prepare_inputs
 import time
 import re
 import hopsworks
+from pathlib import Path
 load_dotenv()
 
 METRICS = ["weather", "humidity", "wind_speed", "wind_degree","precipitation", "rain_probability", "uv_index", "fused_aqi"]
@@ -26,16 +27,13 @@ all_Results = "data/results/model_results_all.csv"
 best_model = "data/results/best_models.csv"
 features_json = "models/classical_features.json"
 models_folder = "models"
-limits = {"humidity": (0, 100), "rain_probability": (0, 100), "precipitation": (0, None),
-          "wind_speed": (0, None), "uv_index": (0, None), "fused_aqi": (0, None)}
+limits = {"humidity": (0, 100), "rain_probability": (0, 100), "precipitation": (0, None),"wind_speed": (0, None), "uv_index": (0, None), "fused_aqi": (0, None)}
 modelSupported = {"ridge", "random_forest"} 
 USE_CACHE = os.getenv("USE_CACHE") == "1"
 MAX_HOURS=3
 USE_LLM = os.getenv("USE_LLM", "1") == "1"
 AUDIENCES = ["general public", "sensitive groups", "outdoor workers"]
-# LIVE = LOG_BACKEND == "hopsworks" 
-# Model configuration
-LIVE = True
+LIVE = LOG_BACKEND == "hopsworks" 
 log= logging.getLogger("agents")
 
 _RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
@@ -224,7 +222,6 @@ def pick_model(metric, best, results):
     return None, f"no best model winner {winner})"
 
 def predict(model, row, features):
-    # model: fitted DeltaModel / sklearn estimator; row: 1-row DataFrame; features: list of column names
     y = float(np.ravel(model.predict(row[list(features)]))[0])
     if not np.isfinite(y):
         raise ValueError("not a finite prediction")
@@ -234,11 +231,11 @@ def get_model(metric, best, results):
     if LIVE:
         registered = Project().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
         folder = registered.download()
-        with open(f"{folder}/meta.json", "r") as f:
+        with open(f"{folder}/meta.json","r") as f:
             kind = json.load(f)["model"]
-        with open(f"{folder}/features.json", "r") as f:
+        with open(f"{folder}/features.json","r") as f:
             features = json.load(f)
-        return joblib.load(f"{folder}/model.joblib"), kind, features, ""
+        return joblib.load(f"{folder}/modeljoblib"), kind, features, ""
     kind, note = pick_model(metric, best, results)
     if kind is None:
         raise ValueError(note)
@@ -261,89 +258,72 @@ def checkLimit(metric, value, current, history):
     return value, "; ".join(notes)
 
 def forecast_Agents(s: State):
-  history = loadHistory()
+    history = loadHistory()
+    best_df = read_csv_or_empty(best_model, ["feature", "model"])
+    best = dict(zip(best_df["feature"], best_df["model"]))
+    results = read_csv_or_empty(all_Results, ["feature", "model", "rmse"])
+    loaded = {}
+    load_errors = {}
+    for m in METRICS:
+        try:
+            loaded[m] = get_model(m, best, results)
+        except Exception as e:
+            load_errors[m] = e
+            log.warning("%s: could not load model: %s", m, e)
+    needed = []
+    for _model, _kind, _features, _note in loaded.values():
+        for c in _features:
+            if c not in needed:
+                needed.append(c)
 
-  best_df = read_csv_or_empty(best_model, ["feature", "model"])
-  best = dict(zip(best_df["feature"], best_df["model"]))
-  results = read_csv_or_empty(all_Results, ["feature", "model", "rmse"])
+    prepared_df = prepare_inputs(history)
+    complete = prepared_df.dropna(subset=needed) if needed else prepared_df
+    if complete.empty:
+        raise ValueError("no row has all input features")
 
-  # load every metric's model first (registry when LIVE, local files otherwise)
-  loaded = {}
-  load_errors = {}
-  for m in METRICS:
-    try:
-      loaded[m] = get_model(m, best, results)
-    except Exception as e:
-      load_errors[m] = e
-      log.warning("%s: could not load model: %s", m, e)
+    row = complete.iloc[[-1]]
+    latest = pd.Timestamp(row["timestamp"].iloc[0])
+    time_diff = pd.Timestamp(s["time"]) - latest
+    age = time_diff.total_seconds() / 3600
+    target_time = (latest + pd.Timedelta(hours=24)).isoformat()
 
-  needed = []
-  for _model, _kind, _features, _note in loaded.values():
-    for c in _features:
-      if c not in needed:
-        needed.append(c)
+    age_note = ""
+    if age > MAX_HOURS:
+        age_note = f"features are {age:.0f}h old"
 
-  prepared_df = prepare_inputs(history)
-  complete = prepared_df.dropna(subset=needed) if needed else prepared_df
-  if complete.empty:
-    raise ValueError("no row has all input features")
+    forecast = {}
+    rows = []
+    for m in METRICS:
+        current = float(row[m].iloc[0])
+        note = ""
+        try:
+            if m not in loaded:
+                raise load_errors[m]
+            model, kind, m_features, note = loaded[m]
+            value = predict(model, row, m_features)
+            used = kind
+        except Exception as e:
+            log.warning("%s: %s -> using current value", m, e)
+            value = current
+            used = "naive"
+            note = f"fallback: {e}"
 
-  row = complete.iloc[[-1]]
-  latest = pd.Timestamp(row["timestamp"].iloc[0])
-  time_diff = pd.Timestamp(s["time"]) - latest
-  age = time_diff.total_seconds() / 3600
-  target_time = (latest + pd.Timedelta(hours=24)).isoformat()
+        value, check_note = checkLimit(m, value, current, history)
+        notes_list = []
+        for n in [note, check_note, age_note]:
+            if n:
+                notes_list.append(n)
+        final_note = "; ".join(notes_list)
 
-  age_note = ""
-  if age > MAX_HOURS:
-    age_note = f"features are {age:.0f}h old"
+        forecast[m] = value
+        rows.append({"time": s["time"],"target_time": target_time,"metric": m,"model": used,"current": current,"forecast": value,"note": final_note,})
+        log.info("%-17s %-14s now %9.2f -> +24h %9.2f", m, used, current, value)
 
-  forecast = {}
-  rows = []
-
-  for m in METRICS:
-    current = float(row[m].iloc[0])
-    note = ""
-
-    try:
-        if m not in loaded:
-            raise load_errors[m]
-        model, kind, m_features, note = loaded[m]
-        value = predict(model, row, m_features)
-        used = kind
-
-    except Exception as e:
-        log.warning("%s: %s -> using current value", m, e)
-        value = current
-        used = "naive"
-        note = f"fallback: {e}"
-
-    value, check_note = checkLimit(m, value, current, history)
-    notes_list = []
-    for n in [note, check_note, age_note]:
-      if n:
-        notes_list.append(n)
-    final_note = "; ".join(notes_list)
-
-    forecast[m] = value
-    rows.append({
-        "time": s["time"],
-        "target_time": target_time,
-        "metric": m,
-        "model": used,
-        "current": current,
-        "forecast": value,
-        "note": final_note,
-    })
-    log.info("%-17s %-14s now %9.2f -> +24h %9.2f", m, used, current, value)
-
-  os.makedirs(LOGS, exist_ok=True)
-  path = os.path.join(LOGS, "forecast_ledger.csv")
-  file_exists = os.path.exists(path)
-  pd.DataFrame(rows).to_csv(
-      path, mode="a", header=not file_exists, index=False
-  )
-  return {"forecast": forecast}
+    os.makedirs(LOGS, exist_ok=True)
+    path = os.path.join(LOGS, "forecast_ledger.csv")
+    file_exists = os.path.exists(path)
+    pd.DataFrame(rows).to_csv(path, mode="a", header=not file_exists, index=False)
+    return {"forecast": forecast}
 
 def levelFrom(value, steps):
     level = None
@@ -364,7 +344,6 @@ def checkRules(f):
         heat = "advisory"
     add("heat", heat, "weather")
     add("cold", "advisory" if f["weather"] <= 5 else None, "weather")
-
     add("wind", levelFrom(f["wind_speed"], [("warning", 10.8), ("severe", 17.2)]), "wind_speed")
 
     if f["precipitation"] >= 7.6:
@@ -464,7 +443,6 @@ def parse_messages(text):
     data = json.loads(text[start:end])
     if set(data.keys()) != set(AUDIENCES):
         raise ValueError("Wrong audience keys: " + str(sorted(data.keys())))
-
     out = {}
     for key, value in data.items():
         out[key] = str(value).strip()
@@ -472,8 +450,6 @@ def parse_messages(text):
         if len(message) < 20 or len(message) > 400:
             raise ValueError("A message is of invalid length")
     return out
-
-
 
 
 def LLM_messgges(run_time, hazard, level, value, fixed):
@@ -848,8 +824,7 @@ def model_drift(df):
     ledger["target_time"] = pd.to_datetime(ledger["target_time"], utc=True)
     ledger = ledger[ledger["model"] != "naive"].drop_duplicates(["metric", "target_time"], keep="last")
     newest = df["timestamp"].max()
-    ledger = ledger[(ledger["target_time"] <= newest) &
-                    (ledger["target_time"] >= newest - pd.Timedelta(hours=LIVE_HOURS))]
+    ledger = ledger[(ledger["target_time"] <= newest) & (ledger["target_time"] >= newest - pd.Timedelta(hours=LIVE_HOURS))]
     scores = {}
     for m in METRICS:
         r = ledger[ledger["metric"] == m]
@@ -904,31 +879,31 @@ def driftAgents(s: State):
     time_since_last = now - dt.datetime.fromisoformat(last)
     if time_since_last < dt.timedelta(hours=DRIFT_EVERY_HOURS):
       return {"drift": {"checked": False}}
-
+ 
   data_scores = {}
   model_scores = {}
-
+ 
   try:
     df = loadFull()
     data_scores = data_drift(df)
     model_scores = model_drift(df)
   except Exception as e:
     log.warning("drift check failed: %s", e)
-
+ 
   if not data_scores and not model_scores:
     log.warning("drift: not enough data")
     return {"drift": {"checked": False, "error": "not enough data"}}
-
+ 
   rows = []
   drifted_data = []
   drifted_model = []
-
+ 
   for m, values in data_scores.items():
     score, ref_rows, live_rows = values
     is_drift = score >= DRIFT_THRESHOLD
     if is_drift:
       drifted_data.append(m)
-
+ 
     rows.append({
         "time": s["time"],
         "metric": m,
@@ -939,13 +914,13 @@ def driftAgents(s: State):
         "action": "none",
         "detail": f"reference_rows={ref_rows}; live_rows={live_rows}",
     })
-
+ 
   for m, values in model_scores.items():
     ratio, recent, base, pairs = values
     is_drift = ratio >= MODEL_DRIFT_RATIO
     if is_drift:
       drifted_model.append(m)
-
+ 
     rows.append({
         "time": s["time"],
         "metric": m,
@@ -959,31 +934,31 @@ def driftAgents(s: State):
             f" forecasts_checked={pairs}"
         ),
     })
-
+ 
   retrain_requested = False
   if drifted_model or drifted_data:
     status = "flagged"
   else:
     status = "none"
-
+ 
   if drifted_model or len(drifted_data) >= DATA_DRIFT_METRICS:
     asked = s["memory"].get("last_retrain_request")
     in_cooldown = False
-
+ 
     if asked:
       time_since_request = now - dt.datetime.fromisoformat(asked)
       if time_since_request < dt.timedelta(hours=RETRAIN_COOLDOWN_HOURS):
         in_cooldown = True
-
+ 
     if in_cooldown:
       status = "flagged (retraining cooldown)"
     else:
       model_text = drifted_model if drifted_model else "none"
       data_text = drifted_data if drifted_data else "none"
       reason = f"drift: model {model_text}, data {data_text}"
-
+ 
       sent = request_training(reason)
-      retrain_requested = sent == "sent"
+      retrain_requested = True          # tried: start the cooldown even if GitHub said no
       body_lines = []
       for r in rows:
         if r["drifted"]:
@@ -993,27 +968,30 @@ def driftAgents(s: State):
           )
           body_lines.append(line)
       body = "\n".join(body_lines)
-
-      email_subject = f"Drift detected: {reason}"
+ 
+      email_subject = "AgentWeather: the weather has changed from what the models learned"
       email_message = (
-          f"KARACHI forecasting system,"
-          f" {s['time']}\n\n{body}\n\nExtra training run: {sent}"
+          f"The forecasting system noticed a change on {s['time'][:16].replace('T', ' ')} UTC.\n\n"
+          "Changed metrics (a higher score means a bigger change):\n"
+          f"{body}\n\n"
+          f"Extra training run: {'started' if sent == 'sent' else 'could not be started (' + sent + ')'}\n\n"
+          "This message is sent at most once every 3 days. You can close this issue once the models were retrained."
       )
       team = alert_team(email_subject, email_message)
-
+ 
       status = f"retraining {sent}; team alert {team}"
-
+ 
   for r in rows:
     if r["drifted"]:
       r["action"] = status
-
+ 
   os.makedirs(LOGS, exist_ok=True)
   path = os.path.join(LOGS, "drift_log.csv")
   file_exists = os.path.exists(path)
   pd.DataFrame(rows, columns=DRIFT_COLUMNS).to_csv(
       path, mode="a", header=not file_exists, index=False
   )
-
+ 
   log.info(
       "drift: data %s | model %s | %s",
       drifted_data or "ok",
@@ -1023,11 +1001,11 @@ def driftAgents(s: State):
   data_summary = {}
   for m, v in data_scores.items():
     data_summary[m] = v[0]
-
+ 
   model_summary = {}
   for m, v in model_scores.items():
     model_summary[m] = v[0]
-
+ 
   return {
       "drift": {
           "checked": True,
@@ -1039,43 +1017,71 @@ def driftAgents(s: State):
           "retrain_requested": retrain_requested,
       }
   }
-
+ 
 def next_step(s: State):
     now = dt.datetime.fromisoformat(s["time"])
     due = now.replace(hour=REPORT_HOUR)
     last = s["memory"]["last_report"]
     daily = now >= due and (last is None or dt.datetime.fromisoformat(last) < due)
     return "report" if s.get("new_alert") or daily else "drift"
-
+ 
+def safe_node(agent, default):
+    """If one agent crashes: write it to the failure log and let the run (and the memory) continue."""
+    def wrap(fn):
+        def inner(s):
+            try:
+                return fn(s)
+            except Exception as e:
+                log.error("%s agent failed: %s", agent, e)
+                os.makedirs(LOGS, exist_ok=True)
+                path = f"{LOGS}/agent_failures.csv"
+                row = [{"time": s["time"], "agent": agent, "model": "-", "error": f"agent crashed: {str(e)[:250]}"}]
+                pd.DataFrame(row).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
+                return default
+        return inner
+    return wrap
+ 
+ 
 g = StateGraph(State)
 g.add_node("forecast", forecast_Agents)
-g.add_node("alert", alertAgents)
-g.add_node("report", reportAgent)
-g.add_node("drift", driftAgents)
+g.add_node("alert", safe_node("alert", {"alerts": [], "new_alert": False})(alertAgents))
+g.add_node("report", safe_node("report", {"report": ""})(reportAgent))
+g.add_node("drift", safe_node("drift", {"drift": {"checked": False}})(driftAgents))
 g.add_edge(START, "forecast")
 g.add_edge("forecast", "alert")
 g.add_conditional_edges("alert", next_step, {"report": "report", "drift": "drift"})
 g.add_edge("report", "drift")
 g.add_edge("drift", END)
 graph = g.compile()
-
+ 
 def run(at=None):
     now = (at or dt.datetime.now(dt.timezone.utc)).replace(minute=0, second=0, microsecond=0)
     memory = load_memory()
+    final = {}
     try:
         final = graph.invoke({"time": now.isoformat(), "memory": memory})
-        memory = {"last_report": now.isoformat() if final.get("report") else memory["last_report"],"alert_keys": [a["key"] for a in final.get("alerts", [])]}
+        drift = final.get("drift", {})
+        memory = {
+            "last_report": now.isoformat() if final.get("report") else memory.get("last_report"),
+            "alert_keys": [a["key"] for a in final.get("alerts", [])],
+            "last_drift_check": now.isoformat() if drift.get("checked") else memory.get("last_drift_check"),
+            "last_retrain_request": now.isoformat() if drift.get("retrain_requested") else memory.get("last_retrain_request"),
+        }
         os.makedirs(LOGS, exist_ok=True)
         with open(f"{LOGS}/memory.json", "w") as f:
             json.dump(memory, f)
-        if LOG_BACKEND == "hopsworks":            
+        if LOG_BACKEND == "hopsworks":
             path = f"{LOGS}/agent_state.csv"
-            row = [{"time": now.isoformat(), "last_report": memory["last_report"],"alert_keys": json.dumps(memory["alert_keys"])}]
+            row = [{"time": now.isoformat(), "last_report": memory["last_report"],
+                    "alert_keys": json.dumps(memory["alert_keys"]),
+                    "last_drift_check": memory["last_drift_check"],
+                    "last_retrain_request": memory["last_retrain_request"]}]
             pd.DataFrame(row).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
     finally:
-        flush_logs(now.isoformat())               
+        flush_logs(now.isoformat())               # also keeps the failure log if a run crashes
     return final
-
+ 
+ 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     run()
