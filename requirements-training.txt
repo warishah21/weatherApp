@@ -6,3 +6,6 @@ joblib
 python-dotenv
 hopsworks[python]
 requests
+shap 
+lime 
+matplotlib

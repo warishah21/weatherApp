@@ -38,9 +38,10 @@ def main(register = True, skip=()):
     print("Validation rows:", len(validation_split))
     print("All rows:", len(df_all))
 
- 
+    trained = {}
     def classical():
         model_df, importance_df, models = train_model.run(train_split, validation_split)
+        trained.update(models)
         table, _ = train_model.compare_with_naive(model_df, validation_split)
         table.to_csv(os.path.join(RESULTS_DIR, "model_results.csv"), index=False)
         importance_df.to_csv(os.path.join(RESULTS_DIR, "feature_importance.csv"))
@@ -81,16 +82,22 @@ def main(register = True, skip=()):
     if register:
         import importlib.util
         import hopsworks
-
         spec = importlib.util.spec_from_file_location("local_model_registry", "model_registry.py")
         model_registry = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(model_registry)
-
         project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
         timed("register", lambda: model_registry.run_all(project.get_model_registry()), duration)
 
     else:
         print("Registry not updated")
+    try:
+        import live_Explanation
+        timed("explanations",lambda: live_Explanation.run(trained,train_split,df_all,write=register),duration)
+    except Exception as e:
+        msg = "explanations fialed:" + str(e)[:200]
+        print("WARNING",msg)
+        warnings.append(msg)
+        
     summary = {
         "started_at": start.isoformat(),
         "reason": os.getenv("TRAIN_REASON", "manual"),
