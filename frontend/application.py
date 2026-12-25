@@ -396,4 +396,106 @@ def page_drift():
         left, right = st.columns(2)
         with left:
             st.markdown("**Weather compared with training**")
-            st.dataframe(pd.DataFrame({"Measure": data["metric"].map(NAMES), "Change": da
+            st.dataframe(pd.DataFrame({"Measure": data["metric"].map(NAMES), "Change": data["score"].map(lambda s: change_level(s, 0.25, 0.1))})
+                         if len(data) else pd.DataFrame({"": ["Not enough data yet."]}), hide_index=True)
+        with right:
+            st.markdown("**Are recent forecasts as accurate as expected?**")
+            st.dataframe(pd.DataFrame({"Measure": model["metric"].map(NAMES),
+                                       "Accuracy": model["score"].map(lambda s: "🔴 Worse than expected" if s >= 1.5 else "🟢 As expected")})
+                         if len(model) else pd.DataFrame({"": ["Needs a day of forecasts first."]}), hide_index=True)
+        events = drift[drift["drifted"].astype(str) == "True"].sort_values("time", ascending=False).drop_duplicates(["time", "drift_type"]).head(10)
+        if len(events):
+            with st.expander("Earlier change alerts"):
+                def action(a):
+                    a = str(a)
+                    return ("Extra training started" if "retraining sent" in a else "Extra training could not be started" if "failed" in a
+                            else "Handled recently" if "cooldown" in a else "Noted")
+                st.dataframe(pd.DataFrame({"When": events["time"].map(when),
+                                           "What": events["drift_type"].map(lambda t: "Weather changed" if t == "data" else "Forecasts less accurate"),
+                                           "Action": events["action"].map(action)}), hide_index=True)
+
+    st.subheader("Problems with the AI assistant")
+    fails = logs("agent_failures")
+    st.metric("Problems so far", len(fails))
+    if len(fails):
+        recent = fails.sort_values("time", ascending=False).head(15)
+        st.dataframe(pd.DataFrame({"When": recent["time"].map(when), "Where": kind_label(recent["agent"], STEPS),
+                                   "What happened": recent["error"].map(reason)}), hide_index=True)
+        st.caption("When the AI assistant fails, the system uses standard text, so alerts and reports still appear.")
+        with st.expander("Technical details"):
+            st.dataframe(recent, hide_index=True)
+    else:
+        st.caption("No problems so far.")
+
+
+def date_span(row, start, end):
+    try:
+        return f"{pd.Timestamp(row[start]):%d %b} to {pd.Timestamp(row[end]):%d %b %Y}"
+    except Exception:
+        return "not recorded"
+
+
+def page_models():
+    st.title("Models")
+    events = logs("registry_events")
+    if len(events):
+        live = events[events["name"].astype(str).str.startswith("live_") & (events["is_current"].astype(str) == "True")]
+        cur = live.sort_values("time").drop_duplicates("metric", keep="last")
+        st.subheader("Models in use")
+        st.caption("The hourly forecast uses these. A new model only replaces the one in use if it scores better on recent days it has not seen.")
+
+        def better(r):
+            if str(r.get("evaluable")) != "True":
+                return "Not measurable"
+            return "Yes" if r.get("skill", 0) > 0 else "No"
+
+        st.dataframe(pd.DataFrame({
+            "Measure": cur["metric"].map(NAMES), "Model": cur["model"].map(lambda m: MODELS.get(m, m)),
+            "Version": cur["version"], "Trained on": [date_span(r, "train_start", "train_end") for _, r in cur.iterrows()],
+            "Tested on": [date_span(r, "validation_start", "validation_end") for _, r in cur.iterrows()],
+            "Typical error": cur["rmse"].round(2), "Better than the value 24 h earlier?": [better(r) for _, r in cur.iterrows()],
+            "Registered": cur["time"].map(when)}), hide_index=True)
+    else:
+        st.info("The model list appears after the next training run.")
+
+    best = csv(f"{RESULTS}/best_models.csv")
+    if best.empty:
+        return
+    st.subheader("Best model found for each measure")
+    st.write("Several model types were tested, including slower ones that the hourly forecast does not run. "
+             "The comparison point is simply the value from 24 hours earlier.")
+
+    def beats(v):
+        return {"True": "Yes", "False": "No"}.get(str(v), "Not measurable")
+
+    st.dataframe(pd.DataFrame({"Measure": best["feature"].map(NAMES), "Best model": best["model"].map(lambda m: MODELS.get(m, m)),
+                               "Typical error": best["rmse"].round(2),
+                               "Better than the value 24 h earlier?": best["beats_naive"].map(beats)}), hide_index=True)
+    allm = csv(f"{RESULTS}/model_results_all.csv")
+    if len(allm):
+        with st.expander("All models tested"):
+            st.dataframe(allm, hide_index=True)
+
+
+# ---- sidebar -----------------------------------------------------------------------------------------------
+if not api_key():
+    st.error("The dashboard is not connected yet (the secret API_KEY_HOPSWORKS is missing).")
+    st.stop()
+try:
+    feature_store()
+except Exception as e:
+    st.error("The dashboard could not connect to the data store. Please try again in a few minutes.")
+    with st.expander("Technical details"):
+        st.write(str(e)[:300])
+    st.stop()
+
+PAGES = {"Forecast": page_forecast, "Weather report": page_report, "Alerts and activity": page_agents,
+         "How it works": page_explain, "Monitoring": page_drift, "Models": page_models}
+st.sidebar.title("🌤️ AgentWeather")
+st.sidebar.caption("Karachi · forecasts 24 hours ahead")
+page = st.sidebar.radio("Pages", list(PAGES), label_visibility="collapsed")
+if st.sidebar.button("Refresh data"):
+    st.cache_data.clear()
+_, error = load_logs()
+st.sidebar.caption("Could not load the latest data." if error else "Updates automatically every hour.")
+PAGES[page]()
