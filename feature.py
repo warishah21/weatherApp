@@ -1,5 +1,4 @@
 import pandas as pd
-
 #converting us and pm2.5 scale to an array(chi,ihi,ilo,cho) => ( (pm_low, pm_high, aqi_low, aqi_high))
 breakpoints = [(0.0, 9.0, 0, 50), (9.1, 35.4, 51, 100), (35.5, 55.4, 101, 150), (55.5, 125.4, 151, 200), (125.5, 225.4, 201, 300),(225.5, 325.4, 301, 500)]
 
@@ -11,7 +10,6 @@ def convertingPM25(PM25):
     if PM25 is None or pd.isna(PM25):
         return None
     PM25 = max(float(PM25), 0.0)
-
     for low_pm,high_pm,low_aqi,high_aqi in breakpoints:
         if PM25 <= high_pm:
             return calculate_airquality(max(PM25,low_pm), low_pm, high_pm, low_aqi, high_aqi)
@@ -41,19 +39,22 @@ def add_data_to_row(openweather_temp,openweather_aq,aciqn,openmeteo):
     PM25 = get_PM25_ow_data(openweather_aq)
     aqi_OPENWEATHER = convertingPM25(PM25)
     aciqn_aqi = get_aqicn_data(aciqn)
-    fuse_aq = choose_appropriate_aqi(aciqn_aqi,aqi_OPENWEATHER)
+    fuse_aq = choose_appropriate_aqi(aqi_OPENWEATHER, aciqn_aqi)
     openMeteo = openmeteo or {}
     ow = openweather_temp or {}
     main = ow.get("main", {})
     wind = ow.get("wind", {})
 
+    def pick(key, fallback):         
+        value = openMeteo.get(key)
+        return value if value is not None else fallback
     return{
         "timestamp": pd.Timestamp.now(tz="UTC").floor("h"),
-        "weather": main.get("temp"),
-        "humidity": main.get("humidity"),
-        "wind_speed": wind.get("speed"),
-        "wind_degree": wind.get("deg"),
-        "precipitation": ow.get("rain", {}).get("1h", 0.0) if ow else None,
+        "weather": pick("temp", main.get("temp")),
+        "humidity": pick("humidity", main.get("humidity")),
+        "wind_speed": pick("wind_speed", wind.get("speed")),
+        "wind_degree": pick("wind_degree", wind.get("deg")),
+        "precipitation": pick("precipitation", ow.get("rain", {}).get("1h", 0.0) if ow else None),
         "rain_probability": openMeteo.get("rain_probab"),
         "uv_index": openMeteo.get("uv_index"),
         "openweather_aqi": aqi_OPENWEATHER,

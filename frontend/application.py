@@ -9,20 +9,20 @@ st.set_page_config(page_title="AgentWeather", layout="wide")
 
 RESULTS = "data/results"
 EXPLAIN = f"{RESULTS}/explain"
-LOG_TABLES = ["forecast_ledger", "alerts", "reports", "agent_calls", "agent_failures", "drift_log"]
+LOG_TABLES = ["forecast_ledger", "alerts", "reports", "agent_calls", "agent_failures", "drift_log", "explanations",
+              "shap_daily", "lime_daily", "registry_events"]
+UNITS = {"weather": " °C", "humidity": " %", "wind_speed": " m/s", "wind_degree": "°", "precipitation": " mm",
+         "rain_probability": " %", "uv_index": " points", "fused_aqi": " points"}
 NAMES = {"weather": "Temperature", "humidity": "Humidity", "wind_speed": "Wind speed", "wind_degree": "Wind direction",
          "precipitation": "Rain amount", "rain_probability": "Chance of rain", "uv_index": "UV index",
          "fused_aqi": "Air quality (AQI)"}
 HAZARDS = {"air_quality": "Air quality", "uv": "UV", "heat": "Heat", "cold": "Cold", "wind": "Wind", "rain": "Rain"}
-LEVELS = {"advisory": "🟡 Be aware", "warning": "🟠 Warning", "severe": "🔴 Severe warning"}
+LEVELS = {"advisory": "Be aware", "warning": "Warning", "severe": "Severe warning"}
 AUDIENCES = {"general public": "General public",
              "sensitive groups": "Sensitive groups (children, older adults, people with health conditions)",
              "outdoor workers": "Outdoor workers"}
 MODELS = {"ridge": "Ridge regression", "random_forest": "Random forest", "sarimax": "SARIMAX (time series)",
           "lstm": "LSTM (neural network)", "naive": "Same as the value 24 hours ago"}
-UNITS = {"weather": " °C", "humidity": " %", "wind_speed": " m/s", "wind_degree": "°", "precipitation": " mm",
-        "rain_probability": " %", "uv_index": " points", "fused_aqi": " points"}
-
 def api_key():
     try:
         key = st.secrets["API_KEY_HOPSWORKS"]
@@ -65,23 +65,15 @@ def features_all():
                        else pd.to_datetime(ts, utc=True))
     return df.sort_values("timestamp").reset_index(drop=True)
 
+
 def features():
-    try:
-        df = feature_store().get_feature_group("weather_features", version=2).read()
-    except Exception:
-        return pd.DataFrame()
-    ts = df["timestamp"]
-    df["timestamp"] = (pd.to_datetime(ts, unit="ms", utc=True) if pd.api.types.is_numeric_dtype(ts)
-                       else pd.to_datetime(ts, utc=True))
-    return df.sort_values("timestamp").tail(24 * 14)
+    return features_all().tail(24 * 14)
 
 
 def csv(path):
     return pd.read_csv(path) if os.path.exists(path) else pd.DataFrame()
-
-
 def karachi(ts):
-    return pd.Timestamp(ts).tz_convert("UTC").tz_localize(None) + pd.Timedelta(hours=5)     
+    return pd.Timestamp(ts).tz_convert("UTC").tz_localize(None) + pd.Timedelta(hours=5)     # Pakistan has no DST
 
 
 def when(ts):
@@ -138,9 +130,6 @@ def reason(error):
 
 
 STEPS = {"alert": "Alert wording", "report": "Weather report"}
-
-
-# ---- pages ----------------------------------------------------------------------------------------------
 def page_forecast():
     st.title("The next 24 hours in Karachi")
     ledger = logs("forecast_ledger")
@@ -186,16 +175,11 @@ def page_forecast():
         st.info("The chart is not available right now.")
     else:
         past = feats.set_index(pd.DatetimeIndex(feats["timestamp"].map(karachi)))[metric].tail(72).rename("Measured")
-        fc = ledger[ledger["metric"] == metric].drop_duplicates("target_time").sort_values("target_time")
+        fc = ledger[ledger["metric"] == metric].drop_duplicates("target_time")
         ahead = pd.Series(fc["forecast"].to_numpy(), index=pd.DatetimeIndex(fc["target_time"].map(karachi)), name="Forecast")
-        
-        if len(past) and len(ahead):
-            bridge = pd.Series([past.iloc[-1]], index=[past.index[-1]], name="Forecast")
-            ahead = pd.concat([bridge, ahead])
-            ahead = ahead[~ahead.index.duplicated(keep="last")]
-
         st.line_chart(pd.concat([past, ahead], axis=1).sort_index(), color=["#2F6BFF", "#D8CBB3"])
-
+    with st.expander("Why does the forecast look like this?"):
+        show_explanations(run["time"].iloc[0])
     with st.expander("How this forecast was made"):
         table = run.reset_index()
         st.dataframe(pd.DataFrame({"Measure": table["metric"].map(NAMES), "Now": table["current"].round(1),
@@ -203,7 +187,9 @@ def page_forecast():
                                    "Method": table["model"].map(lambda m: "Backup: same as now" if m == "naive" else MODELS.get(m, m))}),
                      hide_index=True)
 
+
 def show_explanations(run_time=None):
+    """The reasons behind the newest forecast, one short paragraph per measure."""
     why = logs("explanations")
     if why.empty:
         st.caption("The explanations appear after the next update.")
@@ -212,6 +198,7 @@ def show_explanations(run_time=None):
     for m in NAMES:
         if m in why.index:
             st.markdown(f"- {why.loc[m, 'text']}")
+
 
 def summary_text(run):
     f = run["forecast"]
@@ -266,7 +253,8 @@ def page_agents():
         st.caption("Nothing yet.")
     else:
         hist = alerts.drop_duplicates(["time", "key"]).sort_values("time", ascending=False).head(20)
-        st.dataframe(pd.DataFrame({"When": hist["time"].map(when), "Alert": kind_label(hist["hazard"], HAZARDS),"Level": hist["level"].map(lambda l: LEVELS.get(l, l))}), hide_index=True)
+        st.dataframe(pd.DataFrame({"When": hist["time"].map(when), "Alert": kind_label(hist["hazard"], HAZARDS),
+                                   "Level": hist["level"].map(lambda l: LEVELS.get(l, l))}), hide_index=True)
 
     st.subheader("AI assistant requests")
     calls = logs("agent_calls")
@@ -280,35 +268,19 @@ def page_agents():
 
 
 def show_images(folder, pattern, label):
-    files = sorted(glob.glob(os.path.join(str(folder), pattern)))
+    files = sorted(glob.glob(f"{folder}/{pattern}"))
     if not files:
         st.info(f"No {label} yet.")
         return
 
     def nice(path):
-        try:
-            stem = os.path.basename(str(path)).rsplit(".", 1)[0]
-            for prefix in ("shap_", "lime_"):
-                stem = stem.removeprefix(prefix)
-            # Uses globals().get("NAMES") so it won't crash if NAMES is undefined
-            names_map = globals().get("NAMES")
-            if isinstance(names_map, dict) and stem in names_map:
-                return str(names_map[stem])
-            return stem.replace("_", " ").capitalize()
-        except Exception:
-            return str(path)
+        stem = os.path.basename(path).rsplit(".", 1)[0]
+        for prefix in ("shap_", "lime_"):
+            stem = stem.removeprefix(prefix)
+        return NAMES.get(stem, stem.replace("_", " ").capitalize())
 
-    selected = st.selectbox(
-        label, 
-        files, 
-        format_func=nice, 
-        key=f"select_{label}_{pattern}"
-    )
+    st.image(st.selectbox(label, files, format_func=nice))
 
-    if selected and os.path.getsize(selected) > 0:
-        st.image(selected)
-    else:
-        st.warning(f"Image file `{os.path.basename(selected)}` is empty.")
 
 def eda_live():
     df = features_all()
@@ -351,13 +323,13 @@ def eda_live():
         c2.metric("Hours missing", f"{max(hours - df['timestamp'].nunique(), 0):,}")
         if "is_missing" in df.columns:
             c3.metric("Filled in by estimate", f"{df['is_missing'].astype(bool).mean():.0%}")
- 
- 
+
+
 def daily_table(kind):
     rows = logs(kind)
     return rows[rows["time"] == rows["time"].max()] if len(rows) else rows
- 
- 
+
+
 def shap_live():
     rows = daily_table("shap_daily")
     if rows.empty:
@@ -372,8 +344,8 @@ def shap_live():
     st.dataframe(pd.DataFrame({"Input": part["label"], "Influence (%)": (part["share"] * 100).round(0)}), hide_index=True,
                  column_config={"Influence (%)": st.column_config.ProgressColumn("Influence", format="%.0f%%", min_value=0, max_value=100)})
     st.caption("Explained with the random forest model. SHAP is a standard way to measure how much each input matters.")
- 
- 
+
+
 def lime_live():
     rows = daily_table("lime_daily")
     if rows.empty:
@@ -385,18 +357,17 @@ def lime_live():
     unit = UNITS[metric]
     st.write(f"{NAMES[metric]}: now {part['current'].iloc[0]:.1f}{unit}, forecast {part['forecast'].iloc[0]:.1f}{unit}. "
              "These inputs pushed the forecast away from the current value:")
-    st.dataframe(pd.DataFrame({"Input": part["label"],
-                               "Effect": part["weight"].map(lambda w: f"{'▲ raises' if w > 0 else '▼ lowers'} it by {abs(w):.1f}{unit}")}),
-                 hide_index=True)
+    st.dataframe(pd.DataFrame({"Input": part["label"],"Effect": part["weight"].map(lambda w: f"{'▲ raises' if w > 0 else '▼ lowers'} it by {abs(w):.1f}{unit}")}),hide_index=True)
     st.caption("LIME explains one forecast by nudging the inputs and watching how the answer changes.")
 
+
 def page_explain():
-    st.title("How the forecast works")
-    st.write("Everthing on this page is from the new dataset, it changes as new hours arrive")
-    st.subheader("Why forecast is like this")
-    st.caption("Updated every hour:each reason shows the reason")
+    st.title("How the forecasts work")
+    st.write("Everything on this page is recalculated from the newest data, so it changes as new hours arrive.")
+    st.subheader("Why today's forecast looks like this")
+    st.caption("Updated every hour: each reason shows how much it moves the forecast.")
     show_explanations()
-    eda,shap_tab,lime_tab,static = st.tabs(["Data exploration","What matters most (SHAP)","Why the latest forecast (LIME)"," Original Charts"])
+    eda, shap_tab, lime_tab, static = st.tabs(["Data exploration", "What matters most (SHAP)","Why the latest forecast (LIME)", "Original charts"])
     with eda:
         eda_live()
     with shap_tab:
@@ -404,15 +375,13 @@ def page_explain():
     with lime_tab:
         lime_live()
     with static:
-        st.caption("Charts made once on past data, when models were first studied.")
-        show_images("Eda","*.png","Chart")
-        show_images(EXPLAIN,"shap_*.png","Explanation")
+        st.caption("Charts made once, on past data, when the models were first studied.")
+        show_images("eda", "*.png", "Chart")
+        show_images(EXPLAIN, "shap_*.png", "Explanation")
 
 
 def change_level(score, high, low):
-    return "🔴 High" if score >= high else ("🟡 Medium" if score >= low else "🟢 Low")
-
-
+    return "High" if score >= high else ("Medium" if score >= low else "Low")
 def page_drift():
     st.title("Monitoring")
     drift = logs("drift_log")
@@ -426,75 +395,5 @@ def page_drift():
         model = last[last["drift_type"] == "model"]
         left, right = st.columns(2)
         with left:
-            st.markdown("Weather compared with training")
-            st.dataframe(pd.DataFrame({"Measure": data["metric"].map(NAMES), "Change": data["score"].map(lambda s: change_level(s, 0.25, 0.1))})
-                         if len(data) else pd.DataFrame({"": ["Not enough data yet."]}), hide_index=True)
-        with right:
-            st.markdown("Are recent forecasts as accurate as expected?")
-            st.dataframe(pd.DataFrame({"Measure": model["metric"].map(NAMES),
-                                       "Accuracy": model["score"].map(lambda s: "Worse than expected" if s >= 1.5 else "As expected")})
-                         if len(model) else pd.DataFrame({"": ["Needs a day of forecasts first."]}), hide_index=True)
-        events = drift[drift["drifted"].astype(str) == "True"].sort_values("time", ascending=False).drop_duplicates(["time", "drift_type"]).head(10)
-        if len(events):
-            with st.expander("Earlier change alerts"):
-                def action(a):
-                    a = str(a)
-                    return ("Extra training started" if "retraining sent" in a else "Extra training could not be started" if "failed" in a
-                            else "Handled recently" if "cooldown" in a else "Noted")
-                st.dataframe(pd.DataFrame({"When": events["time"].map(when),
-                                           "What": events["drift_type"].map(lambda t: "Weather changed" if t == "data" else "Forecasts less accurate"),
-                                           "Action": events["action"].map(action)}), hide_index=True)
-
-    st.subheader("Problems with the AI assistant")
-    fails = logs("agent_failures")
-    st.metric("Problems so far", len(fails))
-    if len(fails):
-        recent = fails.sort_values("time", ascending=False).head(15)
-        st.dataframe(pd.DataFrame({"When": recent["time"].map(when), "Where": kind_label(recent["agent"], STEPS),
-                                   "What happened": recent["error"].map(reason)}), hide_index=True)
-        st.caption("When the AI assistant fails, the system uses standard text, so alerts and reports still appear.")
-        with st.expander("Technical details"):
-            st.dataframe(recent, hide_index=True)
-    else:
-        st.caption("No problems so far.")
-
-
-def page_models():
-    st.title("Models")
-    best = csv(f"{RESULTS}/best_models.csv")
-    if best.empty:
-        st.info("No model results yet.")
-        return
-    st.write("For each measure, several models were tested on recent days they had not seen. The best one is used. "
-             "The comparison point is simply the value from 24 hours earlier.")
-    def beats(v):
-        return {"True": "Yes", "False": "No"}.get(str(v), "Not measurable")
-
-    st.dataframe(pd.DataFrame({"Measure": best["feature"].map(NAMES), "Best model": best["model"].map(lambda m: MODELS.get(m, m)),
-                               "Typical error": best["rmse"].round(2),
-                               "Better than the value 24 h earlier?": best["beats_naive"].map(beats)}), hide_index=True)
-    allm = csv(f"{RESULTS}/model_results_all.csv")
-    if len(allm):
-        with st.expander("All models tested"):
-            st.dataframe(allm, hide_index=True)
-
-
-if not api_key():
-    st.error("The dashboard is not connected yet!.")
-    st.stop()
-try:
-    feature_store()
-except Exception as e:
-    st.error("The dashboard could not connect to the data store. Please try again in a few minutes.")
-    with st.expander("Technical details"):
-        st.write(str(e)[:300])
-    st.stop()
-PAGES = {"Forecast": page_forecast, "Weather report": page_report, "Alerts and activity": page_agents,"SHAP and Lime": page_explain, "Monitoring": page_drift, "Models": page_models}
-st.sidebar.title("Agent Weather")
-st.sidebar.caption("Karachi - forecasts 24 hours ahead")
-page = st.sidebar.radio("Pages", list(PAGES), label_visibility="collapsed")
-if st.sidebar.button("Refresh data"):
-    st.cache_data.clear()
-_, error = load_logs()
-st.sidebar.caption("Could not load the latest data." if error else "Updates automatically every hour.")
-PAGES[page]()
+            st.markdown("**Weather compared with training**")
+            st.dataframe(pd.DataFrame({"Measure": data["metric"].map(NAMES), "Change": da

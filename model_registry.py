@@ -36,7 +36,7 @@ def pickCandidate(targets, results, families=None):
     return None, None, naive_rmse 
 
 
-def stageArtifact(target,row,path,metrics):
+def stageArtifact(target,row,path,metrics,info=None):
     folder = os.path.join(STAGING_DIR,target)
     shutil.rmtree(folder,ignore_errors=True)
     os.makedirs(folder)
@@ -46,7 +46,8 @@ def stageArtifact(target,row,path,metrics):
     featureFile=os.path.join(MODELS_DIR,"classical_features.json")
     if row["model"] in CLASSICAL_MODELS and os.path.exists(featureFile):
         shutil.copy(featureFile,os.path.join(folder,"features.json"))
-    meta = {"target":target, "model":row["model"],"horizon_hours":24,"metrics":metrics,"trained_at":dt.datetime.now(dt.timezone.utc).isoformat()}
+    meta = {"target":target, "model":row["model"],"horizon_hours":24,"metrics":metrics,"trained_at":dt.datetime.now(dt.timezone.utc).isoformat(),
+            "selection_rule":"lowest validation RMSE; replaces the current model only if its skill is higher",**(info or {})}
     with open(os.path.join(folder,"meta.json"),"w") as f:
         json.dump(meta,f,indent=2)
     return folder
@@ -61,9 +62,11 @@ def get_current_best_skill(model_registry, registry_model_name):
     metrics = getattr(best_model, "training_metrics", None) or {}
     return metrics.get("skill")
 
-def run_registry(model_registry, dry_run=False, prefix="", families=None):
+def run_registry(model_registry, dry_run=False, prefix="", families=None, info=None, events_out=None):
+    """info: training and validation dates, stored with every registered model."""
     results_df = pd.read_csv(RESULTS_FILE)
-    log_entries = []
+    log_entries, events = [], []
+    info = info or {}
     for target in TARGET_FEATURES:
         row, model_path, naive_rmse = pickCandidate(target, results_df, families=families)
         if row is None:
@@ -80,7 +83,7 @@ def run_registry(model_registry, dry_run=False, prefix="", families=None):
             metrics["r2"] = float(row["r2"])
 
         model_name = get_model_name(target, prefix=prefix)
-        currentSkill = get_current_best_skill(model_registry, model_name)
+        currentSkill, currentVersion = get_current_best_skill(model_registry, model_name)
         if currentSkill is None:
             register, reason = True, "first model of this metric"
         elif newSkill > currentSkill + MIN_GAIN: 
@@ -90,22 +93,44 @@ def run_registry(model_registry, dry_run=False, prefix="", families=None):
 
         version = ""
         if register and not dry_run:
-            folder = stageArtifact(target, row, model_path, metrics)
+            folder = stageArtifact(target, row, model_path, metrics, info)
             model = model_registry.python.create_model(name=model_name, metrics=metrics, description=f"{row['model']} forecasting {target} 24h ahead")
             model.save(folder)
             version = getattr(model, "version", "")
         action = ("would register" if dry_run and register else "registered" if register else "kept current")
         cur_txt = "-" if currentSkill is None else f"{currentSkill:.3f}"
         print(f"{model_name}: {row['model']} skill {newSkill:.3f} (current {cur_txt}) -> {action} ({reason})")
-        log_entries.append({"time": dt.datetime.now(dt.timezone.utc).isoformat(), "feature": model_name, "model": row["model"], "new_skill": newSkill, "current_skill": currentSkill, "action": action, "version": version})
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        log_entries.append({"time": now_iso, "feature": model_name, "model": row["model"], "new_skill": newSkill, "current_skill": currentSkill, "action": action, "version": version})
+        events.append({"kind": "registry_events", "time": now_iso, "name": model_name, "metric": target, "model": row["model"],
+                       "version": str(version), "action": action, "is_current": bool(register),
+                       "current_version": str(version if register else currentVersion),
+                       "skill": newSkill, "current_skill": currentSkill, "evaluable": bool(is_evaluable),
+                       "rmse": metrics["rmse"], "mae": metrics["mae"], "r2": metrics.get("r2"), **info})
  
     if not dry_run and log_entries:
         pd.DataFrame(log_entries).to_csv(LOG_FILE, mode="a", index=False, header=not os.path.exists(LOG_FILE))
+    if events_out is not None:
+        events_out.extend(events)
+    else:
+        save_events(events, dry_run)
     return log_entries 
- 
+
+def save_events(events, dry_run=False):
+    if dry_run or not events:
+        return
+    try:
+        from log_store import write_rows
+        write_rows(events, prefix="registry")
+    except Exception as e:
+        print(f"Could not save the registry events: {str(e)[:150]}")
+
 def run_all(model_registry, dry_run=False):
+    events = []
     log = run_registry(model_registry, dry_run)
     log += run_registry(model_registry, dry_run, prefix="live", families=CLASSICAL_MODELS)
+    save_events(events, dry_run)
+    return log
     return log
 
 
@@ -116,4 +141,19 @@ if __name__ == "__main__":
     args = parser.parse_args()
     project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
     run_all(project.get_model_registry(), dry_run=args.dry_run)
+
  
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,9 +1,7 @@
-import datetime as dt
-import os
 import json 
-import time
 import pandas as pd
 import numpy as np
+from log_store import write_rows
 METRICS = ["weather","humidity","wind_speed","wind_degree","precipitation","rain_probability","uv_index","fused_aqi"]
 Labels = {"weather": "temperature","humidity":"humidity","wind_speed":"wind speed","wind_degree":"wind direction","precipitation":"rain amount","rain_probability":"Rain Probability","uv_index":"UV Index","fused_aqi":"air quality"}
 
@@ -44,7 +42,6 @@ def run(models, train_split, df_all, hours=168, top=8, write=True):
     newest = recent.iloc[[-1]]
     stamp = pd.Timestamp.now(tz="UTC").floor("h").isoformat()
     data_time = pd.Timestamp(recent_all.loc[newest.index[0], "timestamp"]).isoformat()
-
     rows = []
     for m in METRICS:
         wrapped = models.get((m, "random_forest"))
@@ -66,27 +63,7 @@ def run(models, train_split, df_all, hours=168, top=8, write=True):
             rows.append({"kind": "lime_daily", "time": stamp, "metric": m, "rank": rank, "label": name,"weight": w, "current": current, "forecast": forecast, "data_until": data_time})
     print(f"explanations: {len(rows)} rows for {len({r['metric'] for r in rows})} metrics")
     if write:
-        write_rows(rows, stamp)
+        write_rows(rows,prf="explain")
     return rows
  
  
-def write_rows(rows, stamp):
-    import hopsworks
-    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
-    df = pd.DataFrame({
-        "row_id": [f"explain-{run_id}-{i}" for i in range(len(rows))],
-        "time": pd.to_datetime([r["time"] for r in rows], utc=True),
-        "kind": [r["kind"] for r in rows],
-        "data": [json.dumps({k: v for k, v in r.items() if k != "kind"}, default=str) for r in rows]})
-    fs = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS")).get_feature_store()
-    for attempt in (1, 2):
-        try:
-            fg = fs.get_or_create_feature_group(
-                name="agent_logs", version=1, primary_key=["row_id"], event_time="time",
-                time_travel_format="HUDI", description="Agent logs: ledger, alerts, reports, LLM calls, failures, state")
-            fg.insert(df, wait=True)
-            return
-        except Exception:
-            if attempt == 2:
-                raise
-            time.sleep(30)

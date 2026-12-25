@@ -13,27 +13,33 @@ OPEN_WEATHER_KEY = os.getenv("OPEN_WEATHER_API")
 Latitude = 24.8608
 Longitude = 67.0104
 
-def get_data(url, params, retries=3):
+def get_data(url, params, retries=6):
     for attempt in range(retries):
-        response = requests.get(url,params=params,timeout=60,headers={"Accept-Encoding": "identity"})
+        wait = 5 * 2 ** attempt   # 5, 10, 20, 40, 80 seconds
+        last = attempt == retries - 1
+        try:
+            response = requests.get(url, params=params, timeout=60,
+                                    headers={"Accept-Encoding": "identity"})
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if last:
+                raise
+            print(f"Connection problem, retrying in {wait}s")
+            time.sleep(wait)
+            continue
 
-        if response.status_code == 429 and attempt < retries - 1:
-            time.sleep(10 * (attempt + 1))
+        if response.status_code in (429, 500, 502, 503, 504) and not last:
+            print(f"Got {response.status_code}, retrying in {wait}s")
+            time.sleep(wait)
             continue
 
         response.raise_for_status()
 
-        if not response.content.strip():
+        if response.content.strip():
+            return response.json()
+        if not last:
+            time.sleep(wait)
 
-            if attempt < retries - 1:
-                time.sleep(5)
-                continue
-
-            raise ValueError("Open-Meteo returned an empty response")
-
-        return response.json()
-
-    raise Exception("Request failed")
+    raise ValueError(f"Empty response from {url}")
 
 #fetch historical weather data form openmeteo
 def weatherBackfill():
@@ -54,22 +60,14 @@ def weatherBackfill():
 
 #fetch historical air quality data
 def airQualityBackfill(end):
-    start = end - pd.Timedelta(days = 60)
-    rows = []
-    while start < end: 
-        stop = min(start + pd.Timedelta(days = 15), end)
-        parameters = {"lat":Latitude, "lon": Longitude,"appid": OPEN_WEATHER_KEY,"start": int(start.timestamp()), "end":int(stop.timestamp())}
-        json_response = get_data("https://api.openweathermap.org/data/2.5/air_pollution/history",parameters)
-        records = json_response.get("list",[])
-        for record in records:
-            timestamp = pd.to_datetime(record["dt"],unit="s",utc=True)
-            pm25 = record["components"]["pm2_5"]
-            air_quality = convertingPM25(pm25)
-
-            rows.append({"timestamp":timestamp,"aqi_ow":air_quality})
-        start = stop
-    data = pd.DataFrame(rows)
-    return data.drop_duplicates(subset="timestamp")
+    parameters = {"latitude": Latitude, "longitude": Longitude, "hourly": "pm2_5",
+                  "past_days": 90, "forecast_days": 1, "timezone": "UTC"}
+    hourly = get_data("https://air-quality-api.open-meteo.com/v1/air-quality", parameters)["hourly"]
+    data = pd.DataFrame({"timestamp": pd.to_datetime(hourly["time"], utc=True),
+                         "pm25": hourly["pm2_5"]}).dropna()
+    data = data[data["timestamp"] <= end].copy()
+    data["aqi_ow"] = data["pm25"].apply(convertingPM25)
+    return data[["timestamp", "aqi_ow"]]
 
 TargetColumns = ["aqi_fused", "temp", "precip_mm", "rain_prob","humidity", "uv_index", "wind_speed", "wind_deg"]
 

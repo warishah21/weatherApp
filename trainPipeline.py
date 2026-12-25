@@ -86,6 +86,8 @@ def main(register = True, skip=()):
         model_registry = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(model_registry)
         project = hopsworks.login(api_key_value=os.getenv("API_KEY_HOPSWORKS"))
+        info = {"train_start":train_split["timestamp"].min().isoformat(),"train_end":train_split["timestamp"].max().isoformat(),"validation_start":validation_split["timestamp"].min().isoformat(),
+                "validation_end":validation_split["timestamp"].max().isoformat(),}
         timed("register", lambda: model_registry.run_all(project.get_model_registry()), duration)
 
     else:

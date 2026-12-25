@@ -2,7 +2,7 @@ import time
 import pandas as pd
 import hopsworks
 from dotenv import load_dotenv
-from fetchapi import get_openweather_weather, get_openweather_airquality, get_aqicn_airquality, get_openmeteo
+from fetchapi import get_openweather_weather, get_openmeteo_airquality, get_aqicn_airquality, get_openmeteo
 from feature import add_data_to_row, cleaning_data,adding_features
 import os
 load_dotenv()
@@ -82,7 +82,7 @@ def run():
     raw_Features, features = get_featureGroup(feature_Store)
 
     weather = safe(get_openweather_weather, "OpenWeather weather")
-    openweather_aq = safe(get_openweather_airquality, "OpenWeather air quality")
+    openweather_aq = safe(get_openmeteo_airquality, "OpenWeather air quality")
     aqicn_data = safe(get_aqicn_airquality, "AQICN")
     openmeteo_data = safe(get_openmeteo, "Open-Meteo")
 
