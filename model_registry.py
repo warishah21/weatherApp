@@ -57,13 +57,16 @@ def get_current_best_skill(model_registry, registry_model_name):
     try:
         best_model = model_registry.get_best_model(registry_model_name, "skill", "max")
     except Exception:
-        return None
+        return None, None
+
+    if best_model is None:
+        return None, None
 
     metrics = getattr(best_model, "training_metrics", None) or {}
-    return metrics.get("skill")
+    version = getattr(best_model, "version", None)
+    return metrics.get("skill"), version
 
 def run_registry(model_registry, dry_run=False, prefix="", families=None, info=None, events_out=None):
-    """info: training and validation dates, stored with every registered model."""
     results_df = pd.read_csv(RESULTS_FILE)
     log_entries, events = [], []
     info = info or {}
