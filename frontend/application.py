@@ -393,16 +393,17 @@ def page_drift():
         st.caption(f"Checked {ago(last['time'].iloc[0])}. The models are retrained every day, so a high level is normal when the season changes.")
         data = last[last["drift_type"] == "data"]
         model = last[last["drift_type"] == "model"]
-        left, right = st.columns(2)
-        with left:
-            st.markdown("**Weather compared with training**")
-            st.dataframe(pd.DataFrame({"Measure": data["metric"].map(NAMES), "Change": data["score"].map(lambda s: change_level(s, 0.25, 0.1))})
-                         if len(data) else pd.DataFrame({"": ["Not enough data yet."]}), hide_index=True)
-        with right:
-            st.markdown("**Are recent forecasts as accurate as expected?**")
-            st.dataframe(pd.DataFrame({"Measure": model["metric"].map(NAMES),
-                                       "Accuracy": model["score"].map(lambda s: "🔴 Worse than expected" if s >= 1.5 else "🟢 As expected")})
-                         if len(model) else pd.DataFrame({"": ["Needs a day of forecasts first."]}), hide_index=True)
+        st.markdown("**Weather compared with training**")
+        st.dataframe(
+            pd.DataFrame({
+                "Measure": data["metric"].map(NAMES),
+                "Change": data["score"].map(lambda s: change_level(s, 0.25, 0.1)),
+            })
+            if len(data)
+            else pd.DataFrame({"": ["Not enough data yet."]}),
+            hide_index=True,
+            use_container_width=True,
+        )
         events = drift[drift["drifted"].astype(str) == "True"].sort_values("time", ascending=False).drop_duplicates(["time", "drift_type"]).head(10)
         if len(events):
             with st.expander("Earlier change alerts"):
