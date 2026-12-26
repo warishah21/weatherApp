@@ -189,7 +189,6 @@ def page_forecast():
 
 
 def show_explanations(run_time=None):
-    """The reasons behind the newest forecast, one short paragraph per measure."""
     why = logs("explanations")
     if why.empty:
         st.caption("The explanations appear after the next update.")
@@ -246,7 +245,6 @@ def page_agents():
             with st.expander(f"{LEVELS.get(first['level'], first['level'])}: {HAZARDS.get(first['hazard'], first['hazard'])}", expanded=True):
                 for _, a in rows.iterrows():
                     st.markdown(f"**{AUDIENCES.get(a['audience'], a['audience'])}:** {a['message']}")
-                st.caption("Written by an AI assistant" if first["source"] == "llm" else "Standard text")
 
     st.subheader("Earlier alerts")
     if alerts.empty:
