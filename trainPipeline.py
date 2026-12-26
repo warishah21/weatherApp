@@ -71,8 +71,6 @@ def main(register = True, skip=()):
             warnings.append(msg)
     else:
         print("Skipping lstm model")
-
-
     table, winners = timed("compare", compare_models.compare, duration)
     compare_models.save(table, winners)
     pd.set_option("display.width", 200)

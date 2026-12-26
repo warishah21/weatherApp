@@ -23,10 +23,10 @@ def get_openweather_weather():
     api_link = "https://api.openweathermap.org/data/2.5/weather"
     parameter = {"lat": latitude, "lon": longitude, "appid": OPENWEATHER_KEY, "units" : "metric"}
     return get_data(api_link, parameter)
-def get_openweather_airquality():
-    api_link = "https://api.openweathermap.org/data/2.5/air_pollution"
-    parameter = {"lat": latitude,"lon":longitude,"appid":OPENWEATHER_KEY}
-    return get_data(api_link,parameter)
+# def get_openweather_airquality():
+#     api_link = "https://api.openweathermap.org/data/2.5/air_pollution"
+#     parameter = {"lat": latitude,"lon":longitude,"appid":OPENWEATHER_KEY}
+#     return get_data(api_link,parameter)
 def get_openmeteo_airquality():
     api_link = "https://air-quality-api.open-meteo.com/v1/air-quality"
     parameter = {"latitude": latitude, "longitude": longitude, "hourly": "pm2_5",

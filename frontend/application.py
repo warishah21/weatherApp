@@ -477,7 +477,6 @@ def page_models():
             st.dataframe(allm, hide_index=True)
 
 
-# ---- sidebar -----------------------------------------------------------------------------------------------
 if not api_key():
     st.error("The dashboard is not connected yet (the secret API_KEY_HOPSWORKS is missing).")
     st.stop()

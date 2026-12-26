@@ -39,15 +39,13 @@ def add_data_to_row(openweather_temp,openweather_aq,aciqn,openmeteo):
     PM25 = get_PM25_ow_data(openweather_aq)
     aqi_OPENWEATHER = convertingPM25(PM25)
     aciqn_aqi = get_aqicn_data(aciqn)
-    fuse_aq = choose_appropriate_aqi(aqi_OPENWEATHER, aciqn_aqi)
+    fuse_aq = aqi_OPENWEATHER
     openMeteo = openmeteo or {}
     ow = openweather_temp or {}
     main = ow.get("main", {})
     wind = ow.get("wind", {})
-
-    def pick(key, fallback):         
-        value = openMeteo.get(key)
-        return value if value is not None else fallback
+    def pick(key, fallback):
+        return openMeteo.get(key)
     return{
         "timestamp": pd.Timestamp.now(tz="UTC").floor("h"),
         "weather": pick("temp", main.get("temp")),

@@ -13,7 +13,6 @@ from train_model import prepare_inputs
 import time
 import re
 import hopsworks
-from pathlib import Path
 load_dotenv()
 
 METRICS = ["weather", "humidity", "wind_speed", "wind_degree","precipitation", "rain_probability", "uv_index", "fused_aqi"]
@@ -27,18 +26,19 @@ all_Results = "data/results/model_results_all.csv"
 best_model = "data/results/best_models.csv"
 features_json = "models/classical_features.json"
 models_folder = "models"
-limits = {"humidity": (0, 100), "rain_probability": (0, 100), "precipitation": (0, None),"wind_speed": (0, None), "uv_index": (0, None), "fused_aqi": (0, None)}
+limits = {"humidity": (0, 100), "rain_probability": (0, 100), "precipitation": (0, None),
+          "wind_speed": (0, None), "uv_index": (0, None), "fused_aqi": (0, None)}
 modelSupported = {"ridge", "random_forest"} 
 USE_CACHE = os.getenv("USE_CACHE") == "1"
 MAX_HOURS=3
 USE_LLM = os.getenv("USE_LLM", "1") == "1"
 AUDIENCES = ["general public", "sensitive groups", "outdoor workers"]
-LIVE = LOG_BACKEND == "hopsworks" 
+LIVE = LOG_BACKEND == "hopsworks"      
 log= logging.getLogger("agents")
 
 _RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
 _PROJECT = None
-LOG_TABLES = ["forecast_ledger","alerts","reports","agent_calls","agent_failures","agent_state","drift_log"]
+LOG_TABLES = ["forecast_ledger","alerts","reports","agent_calls","agent_failures","agent_state","drift_log","explanations"]
 
 def Project():
     global _PROJECT
@@ -58,7 +58,6 @@ def readLog(table):
         except Exception as e:
             print("Warning: could not read", LOG_GROUP, str(e)[:100])
             return pd.DataFrame()
-
         df = df[df["kind"]==table]
         df = df.sort_values("time")
         rows =[]
@@ -86,7 +85,10 @@ def flush_logs(run_time):
         path = f"{LOGS}/{table}.csv"
         
         if os.path.exists(path):
-            csv_data = pd.read_csv(path)
+            try:
+                csv_data = pd.read_csv(path)
+            except pd.errors.EmptyDataError:      
+                continue
             matching_rows = csv_data[csv_data["time"] == run_time]
             records = matching_rows.to_dict("records")
             for record in records:
@@ -129,6 +131,7 @@ def flush_logs(run_time):
                 version=1,
                 primary_key=["row_id"],
                 event_time="time",
+                time_travel_format="HUDI",
                 description="Agent logs: ledger, alerts, reports, LLM calls, failures, state"
             )
             feature_group.insert(final_df, wait=True)
@@ -230,16 +233,11 @@ def get_model(metric, best, results):
     if LIVE:
         registered = Project().get_model_registry().get_best_model(f"live_{metric}", "skill", "max")
         folder = registered.download()
-        base = Path(folder)
-        meta_path = next(base.rglob("meta.json"))
-        features_path = next(base.rglob("features.json"))
-        model_path = next(base.rglob("*joblib"))
-        
-        with open(meta_path, "r") as f:
+        with open(f"{folder}/meta.json", "r") as f:
             kind = json.load(f)["model"]
-        with open(features_path, "r") as f:
+        with open(f"{folder}/features.json", "r") as f:
             features = json.load(f)
-        return joblib.load(model_path), kind, features, ""
+        return joblib.load(f"{folder}/model.joblib"), kind, features, ""
     kind, note = pick_model(metric, best, results)
     if kind is None:
         raise ValueError(note)
@@ -261,11 +259,80 @@ def checkLimit(metric, value, current, history):
         notes.append(f"far from current ({gap:.2f} > 4 x std {standardDeviation:.2f})")
     return value, "; ".join(notes)
 
+UNITS = {"weather": " °C", "humidity": " %", "wind_speed": " m/s", "wind_degree": "°", "precipitation": " mm",
+         "rain_probability": " %", "uv_index": "", "fused_aqi": ""}
+LABELS = {"weather": "temperature", "humidity": "humidity", "wind_speed": "wind speed", "wind_degree": "wind direction",
+          "precipitation": "rain amount", "rain_probability": "chance of rain", "uv_index": "UV level", "fused_aqi": "air quality"}
+DECIMALS = {"wind_speed": 1, "precipitation": 1}
+NO_DIRECTION = {"hour", "weekday", "wind_degree", "wind_dir_sin", "wind_dir_cos"}
+
+
+def plain_feature(name):
+    if name in LABELS:
+        return LABELS[name], ("time" if name in NO_DIRECTION else "level")
+    if name == "hour":
+        return "the time of day", "time"
+    if name == "weekday":
+        return "the day of the week", "time"
+    if name in ("wind_dir_sin", "wind_dir_cos"):
+        return "the wind direction", "time"
+    for suffix, text, kind in [("_avg6", "the average {} of the last 6 hours", "level"),
+                               ("_avg24", "the average {} of the last 24 hours", "level"),
+                               ("_diff3", "{} over the last 3 hours", "trend")]:
+        base = name[:-len(suffix)]
+        if name.endswith(suffix) and base in LABELS:
+            return text.format(LABELS[base]), kind
+    return None
+
+
+def change_from(metric, value, base):
+    return (value - base + 180) % 360 - 180 if metric == "wind_degree" else value - base
+
+def explain_forecast(metric, model, row, features, value, current, prepared):
+    unit, nd = UNITS[metric], DECIMALS.get(metric, 0)
+    shown = unit or " points"
+    typical = prepared[features].median()
+    change = change_from(metric, value, current)
+    effects = []
+    for f in features:
+        words = plain_feature(f)
+        if words is None:
+            continue
+        what_if = row[features].copy()
+        what_if[f] = typical[f]
+        other = predict(model, what_if, features)
+        effect = change - change_from(metric, other, float(what_if[metric].iloc[0]))
+        effects.append((abs(effect), effect, f, words))
+    effects.sort(reverse=True)
+    strongest = effects[0][0] if effects else 0
+    reasons = []
+    for size, effect, f, (words, kind) in effects[:3]:
+        if size < 0.05 or size < 0.1 * strongest:
+            continue
+        v = float(row[f].iloc[0])
+        if kind == "level":
+            state = f"{words} is {'higher' if v > typical[f] else 'lower'} than usual"
+        elif kind == "trend":
+            state = f"{words} is {'rising' if v > 0 else 'falling'}"
+        else:
+            state = words
+        reasons.append(f"{state} ({'raises' if effect > 0 else 'lowers'} it by {size:.1f}{shown})")
+
+    text = f"{LABELS[metric][0].upper() + LABELS[metric][1:]} is forecast at {value:.{nd}f}{unit}"
+    if abs(change) < 0.5 * 10 ** -nd:
+        text += ", about the same as now."
+    elif metric == "wind_degree":
+        text += f", turning {abs(change):.0f}° {'clockwise' if change > 0 else 'anticlockwise'} from now."
+    else:
+        text += f", {abs(change):.1f}{shown} {'higher' if change > 0 else 'lower'} than now."
+    return text + (" Main reasons: " + "; ".join(reasons) + "." if reasons else " There is no strong single reason.")
+
+
 def forecast_Agents(s: State):
     history = loadHistory()
     best_df = read_csv_or_empty(best_model, ["feature", "model"])
     best = dict(zip(best_df["feature"], best_df["model"]))
-    results = read_csv_or_empty(all_Results, ["feature", "model", "rmse"])
+    results = read_csv_or_empty(all_Results, ["feature", "model", "rmse"])  
     loaded = {}
     load_errors = {}
     for m in METRICS:
@@ -274,6 +341,7 @@ def forecast_Agents(s: State):
         except Exception as e:
             load_errors[m] = e
             log.warning("%s: could not load model: %s", m, e)
+
     needed = []
     for _model, _kind, _features, _note in loaded.values():
         for c in _features:
@@ -297,6 +365,8 @@ def forecast_Agents(s: State):
 
     forecast = {}
     rows = []
+    explanations = []
+
     for m in METRICS:
         current = float(row[m].iloc[0])
         note = ""
@@ -306,6 +376,11 @@ def forecast_Agents(s: State):
             model, kind, m_features, note = loaded[m]
             value = predict(model, row, m_features)
             used = kind
+            try:
+                explanations.append({"time": s["time"], "metric": m,"text": explain_forecast(m, model, row, m_features, value, current, prepared_df)})
+            except Exception as e:                    
+                log.warning("%s: could not explain the forecast: %s", m, str(e)[:100])
+
         except Exception as e:
             log.warning("%s: %s -> using current value", m, e)
             value = current
@@ -318,15 +393,21 @@ def forecast_Agents(s: State):
             if n:
                 notes_list.append(n)
         final_note = "; ".join(notes_list)
-
         forecast[m] = value
-        rows.append({"time": s["time"],"target_time": target_time,"metric": m,"model": used,"current": current,"forecast": value,"note": final_note,})
+        rows.append({
+            "time": s["time"],"target_time": target_time,"metric": m,"model": used,"current": current,"forecast": value,"note": final_note,
+        })
         log.info("%-17s %-14s now %9.2f -> +24h %9.2f", m, used, current, value)
 
     os.makedirs(LOGS, exist_ok=True)
     path = os.path.join(LOGS, "forecast_ledger.csv")
     file_exists = os.path.exists(path)
-    pd.DataFrame(rows).to_csv(path, mode="a", header=not file_exists, index=False)
+    pd.DataFrame(rows).to_csv(
+        path, mode="a", header=not file_exists, index=False
+    )
+    if explanations:
+        path = os.path.join(LOGS, "explanations.csv")
+        pd.DataFrame(explanations).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
     return {"forecast": forecast}
 
 def levelFrom(value, steps):
@@ -348,6 +429,7 @@ def checkRules(f):
         heat = "advisory"
     add("heat", heat, "weather")
     add("cold", "advisory" if f["weather"] <= 5 else None, "weather")
+
     add("wind", levelFrom(f["wind_speed"], [("warning", 10.8), ("severe", 17.2)]), "wind_speed")
 
     if f["precipitation"] >= 7.6:
@@ -357,48 +439,45 @@ def checkRules(f):
     return found
 
 MESSAGES = {
-    "air_quality":{
-        "general public":"Air quality will reach {level} level about {value:.0f}"
-                   "stay indoors and keep windows closed",
-        "sensitive groups":"People with heart and respiratory conditions and allergic individuals"
-                   "stay indoors and keep your medications ({value:.0f})",
-        "outdoor workers":"Avoid heavy outdoor works and take breaks indoors,"
-                   "wear a mask({value:.0f})"
-    },
-    "uv":{
-        "general public":"The UV index will be{value:.0f}({level}). Apply sunscreen"
-                   "avoid direct contact with sun rays in the midday",
-        "sensitive groups":"Children, white-skinned people and people on UV-blocking medicine " 
-                   "should stay out of the sun around midday.",
-        "outdoor workers":"Plan work outside out of noon, wear covered clothes and"
-                   "apply sunscreen every two hours."
-    },
-    "heat":{
-        "general public":"Hot weather is expected ({level}, about {value:.0f}C).Use water often"
-                   "and mid day outdoor going, the hottest hours.",
-        "sensitive groups":"Older adults, young children and people with chronic illness are at increased"
-                   "risk of heat. Stay cool and check on neighbours",
-        "outdoor workers":"Take breaks in the shade, drink water every 15 to 20 minutes and" 
-                   "reduce heavy work in the afternoon."
-    },
+    "air_quality": {
+        "general public": "Air quality is forecast to reach a {level} level (AQI about {value:.0f}). "
+                          "Stay indoors where possible and keep windows closed.",
+        "sensitive groups": "People with heart or breathing conditions and people with allergies should "
+                            "stay indoors and keep their medication close (AQI about {value:.0f}).",
+        "outdoor workers": "Avoid heavy outdoor work, take breaks indoors and wear a mask "
+                           "(AQI about {value:.0f})."},
+    "uv": {
+        "general public": "The UV index is forecast at {value:.0f} ({level}). Apply sunscreen and "
+                          "avoid direct sun around midday.",
+        "sensitive groups": "Children, fair-skinned people and anyone taking photosensitising medicine "
+                            "should stay out of the sun around midday.",
+        "outdoor workers": "Plan outdoor work away from midday, wear covering clothes and reapply "
+                           "sunscreen every two hours."},
+    "heat": {
+        "general public": "Hot weather is forecast ({level}, about {value:.0f} C). Drink water often "
+                          "and avoid going outside during the hottest hours.",
+        "sensitive groups": "Older adults, young children and people with chronic illness are at higher "
+                            "risk from heat. Stay cool and check on neighbours.",
+        "outdoor workers": "Take regular breaks in the shade, drink water every 15 to 20 minutes and "
+                           "reduce heavy work in the afternoon."},
     "cold": {
         "general public": "Cold weather is forecast (about {value:.0f} C). Dress in warm layers.",
         "sensitive groups": "Older adults and people with heart or breathing problems should limit "
-                    "time outside and keep warm.",
-        "outdoor workers": "Wear covered clothing and take regular breaks to cool up."},
+                            "time outside and keep warm.",
+        "outdoor workers": "Wear warm clothing and take regular breaks to warm up."},
     "wind": {
         "general public": "Strong winds are forecast ({level}, about {value:.1f} m/s). Secure loose "
-                    "objects and take care when driving.",
+                          "objects and take care when driving.",
         "sensitive groups": "Strong winds can stir up dust. People with breathing problems should "
-                    "limit time outside.",
+                            "limit time outside.",
         "outdoor workers": "Avoid work at height and with cranes or scaffolding, and secure materials "
-                    "and equipment."},
+                           "and equipment."},
     "rain": {
         "general public": "{detail} is forecast ({level}). Take an umbrella and allow extra travel time.",
         "sensitive groups": "Wet and slippery conditions raise the risk of falls. Older adults should "
-                    "avoid unnecessary trips.",
+                            "avoid unnecessary trips.",
         "outdoor workers": "Protect equipment, watch for slippery surfaces and reconsider work on roofs "
-                    "or near water."},
+                           "or near water."},
 }
 
 
@@ -447,6 +526,7 @@ def parse_messages(text):
     data = json.loads(text[start:end])
     if set(data.keys()) != set(AUDIENCES):
         raise ValueError("Wrong audience keys: " + str(sorted(data.keys())))
+
     out = {}
     for key, value in data.items():
         out[key] = str(value).strip()
@@ -454,6 +534,8 @@ def parse_messages(text):
         if len(message) < 20 or len(message) > 400:
             raise ValueError("A message is of invalid length")
     return out
+
+
 
 
 def LLM_messgges(run_time, hazard, level, value, fixed):
@@ -466,13 +548,11 @@ def LLM_messgges(run_time, hazard, level, value, fixed):
     )
 
     text, model = callLLM("alert", prompt, run_time)
-
     if text is None:
         return None, None
 
     try:
         return parse_messages(text), model
-
     except Exception as e:
         os.makedirs(LOGS, exist_ok=True)
         path = f"{LOGS}/agent_failures.csv"
@@ -483,14 +563,7 @@ def LLM_messgges(run_time, hazard, level, value, fixed):
             "model": model or "",
             "error": str(e)[:300]
         }]
-
-        pd.DataFrame(rows).to_csv(
-            path,
-            mode="a",
-            header=not os.path.exists(path),
-            index=False
-        )
-
+        pd.DataFrame(rows).to_csv(path,mode="a",header=not os.path.exists(path),index=False)
         return None, None
 
 
@@ -506,9 +579,10 @@ def alertAgents(s: State):
         messages = messages or fixed 
         alerts.append({"key": key, "hazard": hazard, "metric": metric, "level": level,"value": value, "messages": messages})
         rows += [{"time": s["time"], "key": key, "hazard": hazard, "metric": metric, "level": level,"value": round(value, 2), "audience": who, "message": text,"source": source, "llm_model": model or ""}for who, text in messages.items()]
-    os.makedirs(LOGS, exist_ok=True)
-    path = f"{LOGS}/alerts.csv"
-    pd.DataFrame(rows).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
+    if rows:                     
+        os.makedirs(LOGS, exist_ok=True)
+        path = f"{LOGS}/alerts.csv"
+        pd.DataFrame(rows).to_csv(path, mode="a", header=not os.path.exists(path), index=False)
     new_alert = any(a["key"] not in s["memory"]["alert_keys"] for a in alerts)
     log.info("alerts: %s | new: %s", [a["key"] for a in alerts] or "none", new_alert)
     return {"alerts": alerts, "new_alert": new_alert}
@@ -758,12 +832,12 @@ DRIFT_THRESHOLD = 0.25
 MODEL_DRIFT_RATIO = 1.5
 DATA_DRIFT_METRICS = 3
 DRIFT_EVERY_HOURS = 24 
-RETRAIN_COOLDOWN_HOURS = 24
+RETRAIN_COOLDOWN_HOURS = 72
 LIVE_HOURS = 24 * 7 
 MIN_ROWS = 48 
 MODEL_MIN_PAIRS = 24 
 MIN_VALIDATION_RMSE = 0.01 
-TRAIN_WORKFLOW = "model_training.yml"
+TRAIN_WORKFLOW = "model_training.yml"      
 TRAIN_BRANCH = "main"
 DRIFT_COLUMNS = ["time", "metric", "drift_type", "score", "threshold", "drifted", "action", "detail"]
 
@@ -877,158 +951,154 @@ def alert_team(title, body):
         return f"failed ({str(e)[:80]})"
     
 def driftAgents(s: State):
-  now = dt.datetime.fromisoformat(s["time"])
-  last = s["memory"].get("last_drift_check")
-  if last:
-    time_since_last = now - dt.datetime.fromisoformat(last)
-    if time_since_last < dt.timedelta(hours=DRIFT_EVERY_HOURS):
-      return {"drift": {"checked": False}}
- 
-  data_scores = {}
-  model_scores = {}
- 
-  try:
-    df = loadFull()
-    data_scores = data_drift(df)
-    model_scores = model_drift(df)
-  except Exception as e:
-    log.warning("drift check failed: %s", e)
- 
-  if not data_scores and not model_scores:
-    log.warning("drift: not enough data")
-    return {"drift": {"checked": False, "error": "not enough data"}}
- 
-  rows = []
-  drifted_data = []
-  drifted_model = []
- 
-  for m, values in data_scores.items():
-    score, ref_rows, live_rows = values
-    is_drift = score >= DRIFT_THRESHOLD
-    if is_drift:
-      drifted_data.append(m)
- 
-    rows.append({
-        "time": s["time"],
-        "metric": m,
-        "drift_type": "data",
-        "score": round(score, 4),
-        "threshold": DRIFT_THRESHOLD,
-        "drifted": is_drift,
-        "action": "none",
-        "detail": f"reference_rows={ref_rows}; live_rows={live_rows}",
-    })
- 
-  for m, values in model_scores.items():
-    ratio, recent, base, pairs = values
-    is_drift = ratio >= MODEL_DRIFT_RATIO
-    if is_drift:
-      drifted_model.append(m)
- 
-    rows.append({
-        "time": s["time"],
-        "metric": m,
-        "drift_type": "model",
-        "score": round(ratio, 4),
-        "threshold": MODEL_DRIFT_RATIO,
-        "drifted": is_drift,
-        "action": "none",
-        "detail": (
-            f"recent_rmse={recent:.3f}; validation_rmse={base:.3f};"
-            f" forecasts_checked={pairs}"
-        ),
-    })
- 
-  retrain_requested = False
-  if drifted_model or drifted_data:
-    status = "flagged"
-  else:
-    status = "none"
- 
-  if drifted_model or len(drifted_data) >= DATA_DRIFT_METRICS:
-    asked = s["memory"].get("last_retrain_request")
-    in_cooldown = False
- 
-    if asked:
-      time_since_request = now - dt.datetime.fromisoformat(asked)
-      if time_since_request < dt.timedelta(hours=RETRAIN_COOLDOWN_HOURS):
-        in_cooldown = True
- 
-    if in_cooldown:
-      status = "flagged (retraining cooldown)"
+    now = dt.datetime.fromisoformat(s["time"])
+    last = s["memory"].get("last_drift_check")
+    if last:
+        time_since_last = now - dt.datetime.fromisoformat(last)
+        if time_since_last < dt.timedelta(hours=DRIFT_EVERY_HOURS):
+            return {"drift": {"checked": False}}
+
+    data_scores = {}
+    model_scores = {}
+    try:
+        df = loadFull()
+        data_scores = data_drift(df)
+        model_scores = model_drift(df)
+    except Exception as e:
+        log.warning("drift check failed: %s", e)
+
+    if not data_scores and not model_scores:
+        log.warning("drift: not enough data")
+        return {"drift": {"checked": False, "error": "not enough data"}}
+
+    rows = []
+    drifted_data = []
+    drifted_model = []
+
+    for m, values in data_scores.items():
+        score, ref_rows, live_rows = values
+        is_drift = score >= DRIFT_THRESHOLD
+        if is_drift:
+            drifted_data.append(m)
+        rows.append({
+            "time": s["time"],
+            "metric": m,
+            "drift_type": "data",
+            "score": round(score, 4),
+            "threshold": DRIFT_THRESHOLD,
+            "drifted": is_drift,
+            "action": "none",
+            "detail": f"reference_rows={ref_rows}; live_rows={live_rows}",
+        })
+
+    for m,values in model_scores.items():
+        ratio, recent, base, pairs = values
+        is_drift = ratio >= MODEL_DRIFT_RATIO
+        if is_drift:
+            drifted_model.append(m)
+        rows.append({
+            "time": s["time"],
+            "metric": m,
+            "drift_type": "model",
+            "score": round(ratio, 4),
+            "threshold": MODEL_DRIFT_RATIO,
+            "drifted": is_drift,
+            "action": "none",
+             "detail": (
+                 f"recent_rmse={recent:.3f}; validation_rmse={base:.3f};"
+                 f" forecasts_checked={pairs}"
+            ),
+        })
+    retrain_requested = False
+    if drifted_model or drifted_data:
+        status = "flagged"
     else:
-      model_text = drifted_model if drifted_model else "none"
-      data_text = drifted_data if drifted_data else "none"
-      reason = f"drift: model {model_text}, data {data_text}"
- 
-      sent = request_training(reason)
-      retrain_requested = True          # tried: start the cooldown even if GitHub said no
-      body_lines = []
-      for r in rows:
+        status = "none"
+
+    if drifted_model or len(drifted_data) >= DATA_DRIFT_METRICS:
+        asked = s["memory"].get("last_retrain_request")
+        in_cooldown = False
+
+        if asked:
+            time_since_request = now - dt.datetime.fromisoformat(asked)
+            if time_since_request < dt.timedelta(hours=RETRAIN_COOLDOWN_HOURS):
+                in_cooldown = True
+
+        if in_cooldown:
+            status = "flagged (retraining cooldown)"
+        else:
+            model_text = drifted_model if drifted_model else "none"
+            data_text = drifted_data if drifted_data else "none"
+            reason = f"drift: model {model_text}, data {data_text}"
+
+            sent = request_training(reason)
+            retrain_requested = True          
+            body_lines = []
+            for r in rows:
+                if r["drifted"]:
+                    line = (
+                        f"- {r['metric']} ({r['drift_type']} drift): score {r['score']}"
+                        f" (threshold {r['threshold']}), {r['detail']}"
+                    )
+                    body_lines.append(line)
+            body = "\n".join(body_lines)
+
+            email_subject = "AgentWeather: the weather has changed from what the models learned"
+            email_message = (
+                f"The forecasting system noticed a change on {s['time'][:16].replace('T', ' ')} UTC.\n\n"
+                "Changed metrics (a higher score means a bigger change):\n"
+                f"{body}\n\n"
+                f"Extra training run: {'started' if sent == 'sent' else 'could not be started (' + sent + ')'}\n\n"
+                "This message is sent at most once every 3 days. You can close this issue once the models were retrained."
+            )
+            team = alert_team(email_subject, email_message)
+            status = f"retraining {sent}; team alert {team}"
+
+    for r in rows:
         if r["drifted"]:
-          line = (
-              f"- {r['metric']} ({r['drift_type']} drift): score {r['score']}"
-              f" (threshold {r['threshold']}), {r['detail']}"
-          )
-          body_lines.append(line)
-      body = "\n".join(body_lines)
- 
-      email_subject = "AgentWeather: the weather has changed from what the models learned"
-      email_message = (
-          f"The forecasting system noticed a change on {s['time'][:16].replace('T', ' ')} UTC.\n\n"
-          "Changed metrics (a higher score means a bigger change):\n"
-          f"{body}\n\n"
-          f"Extra training run: {'started' if sent == 'sent' else 'could not be started (' + sent + ')'}\n\n"
-          "This message is sent at most once every 3 days. You can close this issue once the models were retrained."
-      )
-      team = alert_team(email_subject, email_message)
- 
-      status = f"retraining {sent}; team alert {team}"
- 
-  for r in rows:
-    if r["drifted"]:
-      r["action"] = status
- 
-  os.makedirs(LOGS, exist_ok=True)
-  path = os.path.join(LOGS, "drift_log.csv")
-  file_exists = os.path.exists(path)
-  pd.DataFrame(rows, columns=DRIFT_COLUMNS).to_csv(
-      path, mode="a", header=not file_exists, index=False
-  )
- 
-  log.info(
-      "drift: data %s | model %s | %s",
-      drifted_data or "ok",
-      drifted_model or "ok",
-      status,
-  )
-  data_summary = {}
-  for m, v in data_scores.items():
-    data_summary[m] = v[0]
- 
-  model_summary = {}
-  for m, v in model_scores.items():
-    model_summary[m] = v[0]
- 
-  return {
-      "drift": {
-          "checked": True,
-          "data": data_summary,
-          "model": model_summary,
-          "drifted_data": drifted_data,
-          "drifted_model": drifted_model,
-          "retrain": status,
-          "retrain_requested": retrain_requested,
-      }
-  }
- 
+            r["action"] = status
+
+    os.makedirs(LOGS, exist_ok=True)
+    path = os.path.join(LOGS, "drift_log.csv")
+    file_exists = os.path.exists(path)
+    pd.DataFrame(rows, columns=DRIFT_COLUMNS).to_csv(
+        path, mode="a", header=not file_exists, index=False
+    )
+
+    log.info(
+        "drift: data %s | model %s | %s",
+        drifted_data or "ok",
+        drifted_model or "ok",
+        status,
+    )
+    data_summary = {}
+    for m, v in data_scores.items():
+        data_summary[m] = v[0]
+
+    model_summary = {}
+    for m, v in model_scores.items():
+        model_summary[m] = v[0]
+
+    return {
+        "drift": {
+            "checked": True,
+            "data": data_summary,
+            "model": model_summary,
+            "drifted_data": drifted_data,
+            "drifted_model": drifted_model,
+            "retrain": status,
+            "retrain_requested": retrain_requested,
+        }
+    }
+
+
 def next_step(s: State):
     now = dt.datetime.fromisoformat(s["time"])
     due = now.replace(hour=REPORT_HOUR)
     last = s["memory"]["last_report"]
     daily = now >= due and (last is None or dt.datetime.fromisoformat(last) < due)
     return "report" if s.get("new_alert") or daily else "drift"
- 
+
 def safe_node(agent, default):
     """If one agent crashes: write it to the failure log and let the run (and the memory) continue."""
     def wrap(fn):
@@ -1044,8 +1114,8 @@ def safe_node(agent, default):
                 return default
         return inner
     return wrap
- 
- 
+
+
 g = StateGraph(State)
 g.add_node("forecast", forecast_Agents)
 g.add_node("alert", safe_node("alert", {"alerts": [], "new_alert": False})(alertAgents))
@@ -1057,7 +1127,7 @@ g.add_conditional_edges("alert", next_step, {"report": "report", "drift": "drift
 g.add_edge("report", "drift")
 g.add_edge("drift", END)
 graph = g.compile()
- 
+
 def run(at=None):
     now = (at or dt.datetime.now(dt.timezone.utc)).replace(minute=0, second=0, microsecond=0)
     memory = load_memory()
@@ -1084,8 +1154,8 @@ def run(at=None):
     finally:
         flush_logs(now.isoformat())               # also keeps the failure log if a run crashes
     return final
- 
- 
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     run()
